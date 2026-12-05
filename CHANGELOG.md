@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.2](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.1...v1.2.2) - 2026-12-05
+
+### Other
+
+- 178,373 active installs
+- 177,431 active installs
+- 153,603 active installs
+
 ## [1.2.1](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.0...v1.2.1) - 2026-11-23
 
 ### Other
