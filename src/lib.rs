@@ -993,10 +993,9 @@ impl OpusEncoder {
 
         // voice_ratio / detected_bandwidth from the analysis (opus_encoder.c:1154).
         let silence_thresh = 1.0f32 / (1i64 << self.lsb_depth) as f32;
-        let is_silence = input[..(frame_size * self.channels).min(input.len())]
-            .iter()
-            .fold(0.0f32, |m, &v| m.max(v.abs()))
-            <= silence_thresh;
+        let is_silence =
+            crate::fmath::max_abs(&input[..(frame_size * self.channels).min(input.len())])
+                <= silence_thresh;
         if !is_silence {
             self.voice_ratio = -1;
         }

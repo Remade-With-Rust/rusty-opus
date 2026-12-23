@@ -648,7 +648,7 @@ fn tonality_analysis(
 
     // is_digital_silence (float build): a THRESHOLD at 1 LSB, not exact zero.
     let silence_thresh = 1.0f32 / (1i64 << lsb_depth) as f32;
-    let is_silence = tonal.inmem.iter().fold(0.0f32, |m, &v| m.max(v.abs())) <= silence_thresh;
+    let is_silence = crate::fmath::max_abs(&tonal.inmem) <= silence_thresh;
 
     // Each element written once (was: a zeroed 480-entry array, then every
     // entry overwritten). Element N-1-i takes the window's i-th tap.

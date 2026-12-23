@@ -2092,7 +2092,7 @@ impl CeltEncoder {
             let ovl = mode.overlap.min(frame_size);
             // In API-rate samples (C: CC*(N-overlap)/upsample).
             let head = (frame_size - ovl) / up * channels;
-            let maxabs = |s: &[f32]| s.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let maxabs = crate::fmath::max_abs;
             let n = (nu * channels).min(pcm.len());
             let head_max = maxabs(&pcm[..head.min(n)]);
             let tail_max = maxabs(&pcm[head.min(n)..n]);
