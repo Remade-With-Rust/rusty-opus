@@ -15,19 +15,23 @@ pub fn silk_decode_core(
         [ps_dec.indices.quant_offset_type as usize] as i32;
 
     let mut rand_seed = ps_dec.indices.seed as i32;
-    for i in 0..ps_dec.frame_length as usize {
+    // Each excitation sample built in a register and stored once (it went
+    // through exc_q14[i] up to five times), pulses and output zipped.
+    let frame_len = ps_dec.frame_length as usize;
+    for (exc, &pulse) in ps_dec.exc_q14[..frame_len]
+        .iter_mut()
+        .zip(&pulses[..frame_len])
+    {
         rand_seed = silk_rand(rand_seed);
-        ps_dec.exc_q14[i] = (pulses[i] as i32) << 14;
-        if ps_dec.exc_q14[i] > 0 {
-            ps_dec.exc_q14[i] -= QUANT_LEVEL_ADJUST_Q10 << 4;
-        } else if ps_dec.exc_q14[i] < 0 {
-            ps_dec.exc_q14[i] += QUANT_LEVEL_ADJUST_Q10 << 4;
+        let mut e = (pulse as i32) << 14;
+        if e > 0 {
+            e -= QUANT_LEVEL_ADJUST_Q10 << 4;
+        } else if e < 0 {
+            e += QUANT_LEVEL_ADJUST_Q10 << 4;
         }
-        ps_dec.exc_q14[i] += offset_q10 << 4;
-        if rand_seed < 0 {
-            ps_dec.exc_q14[i] = -ps_dec.exc_q14[i];
-        }
-        rand_seed = silk_add32_ovflw(rand_seed, pulses[i] as i32);
+        e += offset_q10 << 4;
+        *exc = if rand_seed < 0 { -e } else { e };
+        rand_seed = silk_add32_ovflw(rand_seed, pulse as i32);
     }
 
     let mut s_lpc_q14: [i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER] =
