@@ -3529,20 +3529,25 @@ impl OpusDecoder {
                             self.w_celt_out[..silk_out_len]
                                 .copy_from_slice(&self.w_celt_planar[..silk_out_len]);
                         } else {
-                            for i in 0..sub_frame_size {
-                                for ch in 0..self.channels {
-                                    self.w_celt_out[i * self.channels + ch] =
-                                        self.w_celt_planar[ch * sub_frame_size + i];
-                                }
+                            let (l, r) =
+                                self.w_celt_planar[..silk_out_len].split_at(sub_frame_size);
+                            let frames = self.w_celt_out[..silk_out_len].chunks_exact_mut(2);
+                            for ((o, &l), &r) in frames.zip(l).zip(r) {
+                                o[0] = l;
+                                o[1] = r;
                             }
                         }
                     }
 
                     let out_start = fi * silk_out_len;
                     let total = silk_out_len.min(output.len() - out_start);
-                    for j in 0..total {
-                        output[out_start + j] =
-                            (self.w_silk_out[j] + self.w_celt_out[j]).clamp(-1.0, 1.0);
+                    // Both bands and the output walked together: no index checks.
+                    let bands = self.w_silk_out[..total]
+                        .iter()
+                        .zip(&self.w_celt_out[..total]);
+                    for (o, (&s, &c)) in output[out_start..out_start + total].iter_mut().zip(bands)
+                    {
+                        *o = (s + c).clamp(-1.0, 1.0);
                     }
 
                     // SILK->CELT: reset + decode the redundant frame AFTER the main
