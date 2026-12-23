@@ -1580,6 +1580,7 @@ pub struct CeltEncoder {
     w_ebits: Vec<i32>,
     w_fine_priority: Vec<i32>,
     w_collapse_masks: Vec<u32>,
+    w_lowband_scratch: [f32; crate::pvq::MAX_PVQ_N],
     consec_transient: i32,
 
     w_prefilter_pre: Vec<f32>,
@@ -2021,6 +2022,7 @@ impl CeltEncoder {
             w_ebits: vec![0; nb_x_ch],
             w_fine_priority: vec![0; nb_x_ch],
             w_collapse_masks: vec![0; nb_x_ch],
+            w_lowband_scratch: [0.0; crate::pvq::MAX_PVQ_N],
 
             w_prefilter_pre: vec![0.0; channels * (COMBFILTER_MAXPERIOD + MAX_FRAME_SIZE)],
             w_prefilter_pitch_buf: vec![0.0; (COMBFILTER_MAXPERIOD + MAX_FRAME_SIZE) >> 1],
@@ -2846,6 +2848,7 @@ impl CeltEncoder {
             resynth,
             false,
             &mut 0u32,
+            &mut self.w_lowband_scratch,
         );
 
         if anti_collapse_rsv > 0 {
@@ -3012,6 +3015,7 @@ pub struct CeltDecoder {
     w_fine_priority: Vec<i32>,
     w_x: Vec<f32>,
     w_collapse_masks: Vec<u32>,
+    w_lowband_scratch: [f32; crate::pvq::MAX_PVQ_N],
     w_freq: Vec<f32>,
     w_band_amp: Vec<f32>,
     w_pcm_frame: Vec<f32>,
@@ -3073,6 +3077,7 @@ impl CeltDecoder {
 
             w_x: vec![0.0; dec_frame_x_ch + STRIDE_ACCESS_PAD],
             w_collapse_masks: vec![0; nb_x_ch],
+            w_lowband_scratch: [0.0; crate::pvq::MAX_PVQ_N],
             w_freq: vec![0.0; dec_frame_x_ch + 4], // +4: NEON backward pre-rotation reads up to 3 elements past n2
             w_band_amp: vec![0.0; nb_x_ch],
             w_pcm_frame: vec![0.0; DECODE_BUFFER_SIZE],
@@ -3515,6 +3520,7 @@ impl CeltDecoder {
             true,
             self.disable_inv,
             &mut self.rng,
+            &mut self.w_lowband_scratch,
         );
         // Trace X values for comparison with C decoder
         let mut anti_collapse_on = false;
