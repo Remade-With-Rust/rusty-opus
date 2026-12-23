@@ -99,19 +99,19 @@ Columns: location, kind, enclosing function, and the first line of the justifica
 |---:|---|---|---|
 | 218 | unsafe block | `forward_with` | the kernel is only called after `crate::isa::avx()` returns true, which confirms the CPU supports the `avx` feature in its `#[target_feature]`. |
 | 261 | unsafe block | `forward_with` | the kernel is only called after `crate::isa::avx()` returns true, which confirms the CPU supports the `avx` feature in its `#[target_feature]`. |
-| 362 | unsafe block | `backward_with` | the kernel is only called after `crate::isa::avx()` returns true, which confirms the CPU supports the `avx` feature in its `#[target_feature]`. |
-| 420 | unsafe block | `backward_with` | the kernel is only called after `crate::isa::avx()` returns true, which confirms the CPU supports the `avx` feature in its `#[target_feature]`. |
-| 492 | unsafe block | `backward_with` | the kernel is only called after `crate::isa::avx()` returns true, which confirms the CPU supports the `avx` feature in its `#[target_feature]`. |
-| 536 | unsafe fn | `mdct_pre_rotation_avx` | The CPU must support `avx` (check `crate::isa::avx()`). |
-| 565 | unsafe fn | `mdct_post_rotation_avx` | The CPU must support `avx` (check `crate::isa::avx()`). |
-| 593 | unsafe fn | `mdct_backward_pre_rotation_avx` | The CPU must support `avx` (check `crate::isa::avx()`). |
-| 690 | unsafe fn | `mdct_backward_post_rotation_avx` | The CPU must support `avx`. |
-| 746 | unsafe fn | `mdct_tdac_avx` | - The CPU must support `avx` (check `crate::isa::avx()`). |
-| 820 | unsafe block | `mdct_pre_rotation_neon` | NEON is a baseline feature of every aarch64 target, so the intrinsics are available; |
-| 911 | unsafe block | `mdct_post_rotation_neon` | NEON is baseline on aarch64, so the intrinsics are available. |
-| 1001 | unsafe block | `mdct_backward_pre_rotation_neon` | NEON is baseline on aarch64, so the intrinsics are available. |
-| 1076 | unsafe block | `mdct_backward_post_rotation_neon` | the only caller, `MdctLookup::backward`, runs `assert!(output.len() >= overlap2 + n2)` before calling, so `out_base = output + overlap2` is in bounds  |
-| 1182 | unsafe block | `mdct_tdac_neon` | NEON is baseline on aarch64, so the intrinsics are available. |
+| 366 | unsafe block | `backward_with` | the kernel is only called after `crate::isa::avx()` returns true, which confirms the CPU supports the `avx` feature in its `#[target_feature]`. |
+| 424 | unsafe block | `backward_with` | the kernel is only called after `crate::isa::avx()` returns true, which confirms the CPU supports the `avx` feature in its `#[target_feature]`. |
+| 496 | unsafe block | `backward_with` | the kernel is only called after `crate::isa::avx()` returns true, which confirms the CPU supports the `avx` feature in its `#[target_feature]`. |
+| 540 | unsafe fn | `mdct_pre_rotation_avx` | The CPU must support `avx` (check `crate::isa::avx()`). |
+| 569 | unsafe fn | `mdct_post_rotation_avx` | The CPU must support `avx` (check `crate::isa::avx()`). |
+| 597 | unsafe fn | `mdct_backward_pre_rotation_avx` | The CPU must support `avx` (check `crate::isa::avx()`). |
+| 695 | unsafe fn | `mdct_backward_post_rotation_avx` | The CPU must support `avx`. |
+| 751 | unsafe fn | `mdct_tdac_avx` | - The CPU must support `avx` (check `crate::isa::avx()`). |
+| 825 | unsafe block | `mdct_pre_rotation_neon` | NEON is a baseline feature of every aarch64 target, so the intrinsics are available; |
+| 916 | unsafe block | `mdct_post_rotation_neon` | NEON is baseline on aarch64, so the intrinsics are available. |
+| 1006 | unsafe block | `mdct_backward_pre_rotation_neon` | NEON is baseline on aarch64, so the intrinsics are available. |
+| 1081 | unsafe block | `mdct_backward_post_rotation_neon` | the only caller, `MdctLookup::backward`, runs `assert!(output.len() >= overlap2 + n2)` before calling, so `out_base = output + overlap2` is in bounds  |
+| 1187 | unsafe block | `mdct_tdac_neon` | NEON is baseline on aarch64, so the intrinsics are available. |
 
 ## `src/pitch.rs` (28)
 
