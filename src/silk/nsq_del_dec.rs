@@ -224,9 +224,36 @@ unsafe fn silk_lpc_prediction_avx2(
     a_q12: &[i16],
     predict_lpc_order: i32,
 ) -> i32 {
+    // SILK predicts with order 16 (wideband) or 10 (narrow/medium band): give
+    // both a body where the order is a constant, so the tap loop and the tail
+    // unroll. SAFETY (all arms): this fn's contract, forwarded.
+    unsafe {
+        match predict_lpc_order {
+            16 => silk_lpc_prediction_avx2_n::<16>(ps_lpc_q14, idx, a_q12, predict_lpc_order),
+            10 => silk_lpc_prediction_avx2_n::<10>(ps_lpc_q14, idx, a_q12, predict_lpc_order),
+            _ => silk_lpc_prediction_avx2_n::<0>(ps_lpc_q14, idx, a_q12, predict_lpc_order),
+        }
+    }
+}
+
+/// [`silk_lpc_prediction_avx2`]'s body; `ORDER` is the order as a constant, or
+/// 0 for the runtime `predict_lpc_order`.
+///
+/// # Safety
+///
+/// As [`silk_lpc_prediction_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn silk_lpc_prediction_avx2_n<const ORDER: usize>(
+    ps_lpc_q14: &[i32],
+    idx: usize,
+    a_q12: &[i16],
+    predict_lpc_order: i32,
+) -> i32 {
     use core::arch::x86_64::*;
 
-    let order = predict_lpc_order as usize;
+    let order = if ORDER != 0 { ORDER } else { predict_lpc_order as usize };
     let lpc = ps_lpc_q14.as_ptr();
     // Each per-tap product `(lpc*a)>>16` fits in i32 (|lpc|<2^31, |a|<2^15 →
     // |product|<2^46, >>16 <2^31), so accumulating the products as i64 lanes and
