@@ -329,7 +329,7 @@ fn silk_lpc_prediction_scalar(
     out
 }
 
-fn silk_noise_shape_quantizer_short_prediction(
+pub(crate) fn silk_noise_shape_quantizer_short_prediction(
     ps_lpc_q14: &[i32],
     idx: usize,
     a_q12: &[i16],

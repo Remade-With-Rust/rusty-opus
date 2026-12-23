@@ -174,91 +174,16 @@ pub fn silk_decode_core(
         }
 
         for i in 0..ps_dec.subfr_length as usize {
-            let mut lpc_pred_q10: i32 = ps_dec.lpc_order >> 1;
-
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 1],
-                a_q12[0] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 2],
-                a_q12[1] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 3],
-                a_q12[2] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 4],
-                a_q12[3] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 5],
-                a_q12[4] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 6],
-                a_q12[5] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 7],
-                a_q12[6] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 8],
-                a_q12[7] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 9],
-                a_q12[8] as i32,
-            );
-            lpc_pred_q10 = silk_smlawb(
-                lpc_pred_q10,
-                s_lpc_q14[MAX_LPC_ORDER + i - 10],
-                a_q12[9] as i32,
-            );
-
-            if ps_dec.lpc_order == 16 {
-                lpc_pred_q10 = silk_smlawb(
-                    lpc_pred_q10,
-                    s_lpc_q14[MAX_LPC_ORDER + i - 11],
-                    a_q12[10] as i32,
+            // The short-term prediction, (order >> 1) + the order taps, through
+            // the encoder's dispatched kernel (AVX2 / NEON, scalar twin as the
+            // oracle): the same wrapping sum, so the same value.
+            let lpc_pred_q10 =
+                crate::silk::nsq_del_dec::silk_noise_shape_quantizer_short_prediction(
+                    &s_lpc_q14,
+                    MAX_LPC_ORDER + i - 1,
+                    &a_q12[..],
+                    ps_dec.lpc_order,
                 );
-                lpc_pred_q10 = silk_smlawb(
-                    lpc_pred_q10,
-                    s_lpc_q14[MAX_LPC_ORDER + i - 12],
-                    a_q12[11] as i32,
-                );
-                lpc_pred_q10 = silk_smlawb(
-                    lpc_pred_q10,
-                    s_lpc_q14[MAX_LPC_ORDER + i - 13],
-                    a_q12[12] as i32,
-                );
-                lpc_pred_q10 = silk_smlawb(
-                    lpc_pred_q10,
-                    s_lpc_q14[MAX_LPC_ORDER + i - 14],
-                    a_q12[13] as i32,
-                );
-                lpc_pred_q10 = silk_smlawb(
-                    lpc_pred_q10,
-                    s_lpc_q14[MAX_LPC_ORDER + i - 15],
-                    a_q12[14] as i32,
-                );
-                lpc_pred_q10 = silk_smlawb(
-                    lpc_pred_q10,
-                    s_lpc_q14[MAX_LPC_ORDER + i - 16],
-                    a_q12[15] as i32,
-                );
-            }
 
             s_lpc_q14[MAX_LPC_ORDER + i] =
                 silk_add_sat32(res_q14[i], silk_lshift_sat32(lpc_pred_q10, 4));
