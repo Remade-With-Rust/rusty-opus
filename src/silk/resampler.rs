@@ -235,11 +235,18 @@ enum ResamplerMode {
     DownFir,
 }
 
+/// `SilkResampler`'s 2x-upsampled batch: 10 ms at 48 kHz plus the FIR history.
+const FIR_BUF_LEN: usize = 2 * 480 + RESAMPLER_ORDER_FIR_12;
+
 #[derive(Clone)]
 pub struct SilkResampler {
     s_iir: [i32; 6],
 
     s_fir: [i16; RESAMPLER_ORDER_FIR_12],
+
+    /// Batch scratch: the history copy and the upsampler write every cell a
+    /// batch reads, so it is kept here instead of being zeroed per batch.
+    fir_buf: [i16; FIR_BUF_LEN],
 
     delay_buf: [i16; 48],
 
@@ -264,6 +271,7 @@ impl Default for SilkResampler {
         Self {
             s_iir: [0; 6],
             s_fir: [0; RESAMPLER_ORDER_FIR_12],
+            fir_buf: [0; FIR_BUF_LEN],
             delay_buf: [0; 48],
             input_delay: 0,
             fs_in_khz: 0,
@@ -397,9 +405,6 @@ impl SilkResampler {
         rest: &[i16],
         rest_len: i32,
     ) {
-        const MAX_BATCH_IN: usize = 480;
-        const MAX_BUF: usize = 2 * MAX_BATCH_IN + RESAMPLER_ORDER_FIR_12;
-
         let mut out_idx = 0usize;
 
         // One dispatch read per call (was one per output sample).
@@ -411,8 +416,7 @@ impl SilkResampler {
             let n_samples_in = remaining.min(self.batch_size) as usize;
 
             let buf_len = 2 * n_samples_in + RESAMPLER_ORDER_FIR_12;
-            let mut buf_arr = [0i16; MAX_BUF];
-            let buf = &mut buf_arr[..buf_len];
+            let buf = &mut self.fir_buf[..buf_len];
 
             buf[..RESAMPLER_ORDER_FIR_12].copy_from_slice(&self.s_fir);
 
@@ -456,8 +460,7 @@ impl SilkResampler {
             let n_samples_in = remaining.min(self.batch_size) as usize;
 
             let buf_len = 2 * n_samples_in + RESAMPLER_ORDER_FIR_12;
-            let mut buf_arr = [0i16; MAX_BUF];
-            let buf = &mut buf_arr[..buf_len];
+            let buf = &mut self.fir_buf[..buf_len];
 
             buf[..RESAMPLER_ORDER_FIR_12].copy_from_slice(&self.s_fir);
 
