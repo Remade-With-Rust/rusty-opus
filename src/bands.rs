@@ -2073,6 +2073,9 @@ pub fn quant_all_bands(
     resynth: bool,
     disable_inv: bool,
     seed: &mut u32,
+    // The caller's lowband scratch: each use fills exactly the cells it
+    // hands out (prepare_lowband_views), so it is not cleared per call.
+    lowband_scratch_buf: &mut [f32; MAX_PVQ_N],
 ) {
     let _prof = crate::prof::scope(crate::prof::Stage::CeltPvq);
     let mut balance_val = *balance;
@@ -2096,8 +2099,6 @@ pub fn quant_all_bands(
     // reference over uninitialised memory); the checked slice also enforces
     // the length bound that was previously only documented.
     let norm2 = &mut norm2_buf[..norm_size];
-
-    let mut lowband_scratch_buf = [0.0f32; MAX_PVQ_N];
 
     let mut lowband_offset: usize = 0;
     let mut update_lowband = true;
@@ -2230,7 +2231,7 @@ pub fn quant_all_bands(
 
             let (lb_x, lb_out_x) = prepare_lowband_views(
                 norm,
-                &mut lowband_scratch_buf,
+                &mut lowband_scratch_buf[..],
                 allow_lowband_scratch,
                 effective_lowband,
                 norm_pos,
@@ -2252,7 +2253,7 @@ pub fn quant_all_bands(
 
             let (lb_y, lb_out_y) = prepare_lowband_views(
                 norm2,
-                &mut lowband_scratch_buf,
+                &mut lowband_scratch_buf[..],
                 allow_lowband_scratch,
                 effective_lowband,
                 norm_pos,
@@ -2275,7 +2276,7 @@ pub fn quant_all_bands(
             let y_slice = &mut y_all[offset..offset + n];
             let (lb, lb_out) = prepare_lowband_views(
                 norm,
-                &mut lowband_scratch_buf,
+                &mut lowband_scratch_buf[..],
                 allow_lowband_scratch,
                 effective_lowband,
                 norm_pos,
@@ -2299,7 +2300,7 @@ pub fn quant_all_bands(
         } else {
             let (lb, lb_out) = prepare_lowband_views(
                 norm,
-                &mut lowband_scratch_buf,
+                &mut lowband_scratch_buf[..],
                 allow_lowband_scratch,
                 effective_lowband,
                 norm_pos,

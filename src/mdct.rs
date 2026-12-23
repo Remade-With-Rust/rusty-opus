@@ -313,10 +313,14 @@ impl MdctLookup {
             overlap,
             shift,
             stride,
+            (0, usize::MAX),
         );
     }
 
     /// [`backward`](Self::backward) over caller-owned scratch (the codec hot path).
+    ///
+    /// `coded` is a span of coefficient indices outside which the caller knows
+    /// the input to be zero (`(0, usize::MAX)` for no such knowledge).
     #[inline]
     pub(crate) fn backward_with(
         &self,
@@ -327,6 +331,7 @@ impl MdctLookup {
         overlap: usize,
         shift: usize,
         stride: usize,
+        coded: (usize, usize),
     ) {
         let _prof = crate::prof::scope(crate::prof::Stage::CeltMdct);
         // A malformed frame can carry an out-of-range `shift` or a `stride`/size
@@ -346,6 +351,10 @@ impl MdctLookup {
 
         let (trig, _) = self.get_trig(shift);
 
+        // Only the AVX pre-rotation uses the known-zero span.
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let _ = coded;
+
         // Caller-owned scratch (see `MdctScratch`); n4 <= MAX_N4 is checked above.
         let f2 = &mut scratch.f2[..n4];
 
@@ -356,7 +365,16 @@ impl MdctLookup {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
             if crate::isa::avx() {
-                mdct_backward_pre_rotation_avx(input, f2, trig, &st.bitrev[..n4], n4, n2, stride);
+                mdct_backward_pre_rotation_avx(
+                    input,
+                    f2,
+                    trig,
+                    &st.bitrev[..n4],
+                    n4,
+                    n2,
+                    stride,
+                    coded,
+                );
             } else {
                 for i in 0..n4 {
                     let rev = st.bitrev[i] as usize;
@@ -527,16 +545,16 @@ unsafe fn mdct_pre_rotation_avx(
     n4: usize,
     scale: f32,
 ) {
-    for i in 0..n4 {
-        let re = f[2 * i];
-        let im = f[2 * i + 1];
-        let t0 = trig[i];
-        let t1 = trig[n4 + i];
-
+    // Inputs walked zipped after one range check each; only the scatter's
+    // table-driven index into `f2` is still checked per element.
+    let (t0s, t1s) = trig[..2 * n4].split_at(n4);
+    let ins = f[..2 * n4].chunks_exact(2);
+    for (((p, &t0), &t1), &rev) in ins.zip(t0s).zip(t1s).zip(&bitrev[..n4]) {
+        let (re, im) = (p[0], p[1]);
         let yr = re * t0 - im * t1;
         let yi = im * t0 + re * t1;
 
-        f2[bitrev[i] as usize] = KissCpx::new(yr * scale, yi * scale);
+        f2[rev as usize] = KissCpx::new(yr * scale, yi * scale);
     }
 }
 
@@ -556,11 +574,10 @@ unsafe fn mdct_post_rotation_avx(
     n2: usize,
     stride: usize,
 ) {
-    for i in 0..n4 {
-        let fp = &f2[i];
-        let t0 = trig[i];
-        let t1 = trig[n4 + i];
-
+    // The three inputs walked zipped after one range check each; the two
+    // strided output writes keep their checks.
+    let (t0s, t1s) = trig[..2 * n4].split_at(n4);
+    for (i, ((fp, &t0), &t1)) in f2[..n4].iter().zip(t0s).zip(t1s).enumerate() {
         let yr = fp.i * t1 - fp.r * t0;
         let yi = fp.r * t1 + fp.i * t0;
 
@@ -585,18 +602,84 @@ unsafe fn mdct_backward_pre_rotation_avx(
     n4: usize,
     n2: usize,
     stride: usize,
+    coded: (usize, usize),
 ) {
-    for i in 0..n4 {
-        let rev = bitrev[i] as usize;
-        let x1 = input[2 * i * stride];
-        let x2 = input[stride * (n2 - 1 - 2 * i)];
-        let t0 = trig[i];
-        let t1 = trig[n4 + i];
+    // Element i combines coefficients 2i and n2 - 1 - 2i. Where both lie
+    // outside the coded span the result is zero: true for a third of the
+    // elements of a hybrid frame, whose CELT layer starts at band 17. (The
+    // skipped products could only have chosen the sign of that zero, which the
+    // de-emphasis bias removes.)
+    let (lo, hi) = (coded.0.min(n2), coded.1.min(n2));
+    // Element ranges with a nonzero 2i (`a`) and a nonzero n2 - 1 - 2i (`b`).
+    let a = (lo.div_ceil(2).min(n4), hi.div_ceil(2).min(n4));
+    let b = ((n2 - hi).div_ceil(2).min(n4), (n2 - lo).div_ceil(2).min(n4));
+    let (first, last) = (a.0.min(b.0), a.1.max(b.1));
+    let (mid0, mid1) = (a.0.max(b.0).min(last), a.1.min(b.1).max(first));
+    let zero = KissCpx::new(0.0, 0.0);
+    for &rev in bitrev[..first].iter().chain(&bitrev[last..n4]) {
+        f2[rev as usize] = zero;
+    }
+    if mid0 > mid1 {
+        // The two spans do not meet: no element has both inputs (not a layout
+        // Opus codes); take the general form over the whole range.
+        pre_rotate::<true, true>(input, f2, trig, bitrev, n4, n2, stride, first..last);
+        return;
+    }
+    // Between them, the edges have one nonzero input and the middle has both.
+    if a.0 < b.0 {
+        pre_rotate::<true, false>(input, f2, trig, bitrev, n4, n2, stride, first..mid0);
+    } else {
+        pre_rotate::<false, true>(input, f2, trig, bitrev, n4, n2, stride, first..mid0);
+    }
+    pre_rotate::<true, true>(input, f2, trig, bitrev, n4, n2, stride, mid0..mid1);
+    if a.1 > b.1 {
+        pre_rotate::<true, false>(input, f2, trig, bitrev, n4, n2, stride, mid1..last);
+    } else {
+        pre_rotate::<false, true>(input, f2, trig, bitrev, n4, n2, stride, mid1..last);
+    }
+}
 
-        let yr = x2 * t0 + x1 * t1;
-        let yi = x1 * t0 - x2 * t1;
-
-        f2[rev] = KissCpx::new(yi, yr);
+/// Inverse-MDCT pre-rotation of elements `range`. `X1` / `X2`: whether
+/// coefficients `2i` / `n2 - 1 - 2i` can be nonzero there; a product with a
+/// known zero is dropped (which can only change the sign of a zero result).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn pre_rotate<const X1: bool, const X2: bool>(
+    input: &[f32],
+    f2: &mut [KissCpx],
+    trig: &[f32],
+    bitrev: &[i16],
+    n4: usize,
+    n2: usize,
+    stride: usize,
+    range: core::ops::Range<usize>,
+) {
+    // The table inputs walked zipped after one range check each; the strided
+    // input reads and the scatter keep their checks.
+    let (t0s, t1s) = trig[..2 * n4].split_at(n4);
+    let tables = bitrev[range.clone()]
+        .iter()
+        .zip(&t0s[range.clone()])
+        .zip(&t1s[range.clone()]);
+    for (i, ((&rev, &t0), &t1)) in range.zip(tables) {
+        let (yr, yi) = match (X1, X2) {
+            (true, true) => {
+                let x1 = input[2 * i * stride];
+                let x2 = input[stride * (n2 - 1 - 2 * i)];
+                (x2 * t0 + x1 * t1, x1 * t0 - x2 * t1)
+            }
+            (true, false) => {
+                let x1 = input[2 * i * stride];
+                (x1 * t1, x1 * t0)
+            }
+            (false, true) => {
+                let x2 = input[stride * (n2 - 1 - 2 * i)];
+                (x2 * t0, -(x2 * t1))
+            }
+            (false, false) => (0.0, 0.0),
+        };
+        f2[rev as usize] = KissCpx::new(yi, yr);
     }
 }
 
@@ -617,6 +700,11 @@ unsafe fn mdct_backward_post_rotation_avx(
     n2: usize,
     overlap2: usize,
 ) {
+    // One range check per buffer: `i` and `j = n4 - 1 - i` are below `n4`,
+    // so every read is then provably in range, and the writes index the
+    // output window directly.
+    let (f2, trig) = (&f2[..n4], &trig[..2 * n4]);
+    let output = &mut output[overlap2..overlap2 + n2];
     for i in 0..((n4 + 1) >> 1) {
         let im0 = f2[i].r;
         let re0 = f2[i].i;
@@ -635,10 +723,10 @@ unsafe fn mdct_backward_post_rotation_avx(
         let yr1 = re1 * t0_1 + im1 * t1_1;
         let yi1 = re1 * t1_1 - im1 * t0_1;
 
-        output[overlap2 + 2 * i] = yr0;
-        output[overlap2 + n2 - 1 - 2 * i] = yi0;
-        output[overlap2 + n2 - 2 - 2 * i] = yr1;
-        output[overlap2 + 2 * i + 1] = yi1;
+        output[2 * i] = yr0;
+        output[n2 - 1 - 2 * i] = yi0;
+        output[n2 - 2 - 2 * i] = yr1;
+        output[2 * i + 1] = yi1;
     }
 }
 
@@ -1427,6 +1515,62 @@ mod isa_oracle {
                     out.iter().flat_map(|v| [v.r, v.i]).collect::<Vec<f32>>()
                 });
                 close_slices(&s, &c, &format!("opus_fft nfft={nfft}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod coded_span_tests {
+    use super::*;
+
+    /// Telling the inverse MDCT which coefficients are zero must not change a
+    /// value (`==`, so a zero of either sign passes): every size and stride,
+    /// spans with odd edges, empty ones, and ones no element straddles.
+    #[test]
+    fn known_zero_span_matches_full_transform() {
+        let m = crate::modes::default_mode();
+        let mut st = 0x1357_9bdfu32;
+        for (shift, stride) in [
+            (0usize, 1usize),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (3, 8),
+            (3, 4),
+            (3, 2),
+        ] {
+            let n2 = (m.mdct.n >> shift) / 2;
+            let edges = [0, 1, 7, n2 / 8 + 1, n2 / 3, n2 / 2 - 1, n2 / 2, n2 / 2 + 3];
+            let ends = [n2 / 6, n2 / 2 + 1, n2 * 5 / 6, n2 - 3, n2 - 1, n2, n2 + 9];
+            for lo in edges {
+                for hi in ends.into_iter().filter(|&h| h >= lo) {
+                    let mut x = vec![0.0f32; n2 * stride];
+                    for k in lo..hi.min(n2) {
+                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        x[k * stride] = (st >> 8) as f32 / 65_536.0 - 128.0;
+                    }
+                    let run = |coded| {
+                        let mut out = vec![0.25f32; n2 + m.overlap];
+                        let mut scratch = MdctScratch::default();
+                        m.mdct.backward_with(
+                            &mut scratch,
+                            &x,
+                            &mut out,
+                            m.window,
+                            m.overlap,
+                            shift,
+                            stride,
+                            coded,
+                        );
+                        out
+                    };
+                    assert_eq!(
+                        run((lo, hi)),
+                        run((0, usize::MAX)),
+                        "{shift} {stride} {lo}..{hi}"
+                    );
+                }
             }
         }
     }

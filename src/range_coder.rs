@@ -501,6 +501,22 @@ impl RangeCoder {
         ret
     }
 
+    /// `decode_icdf(&[p, 0], ftb)`: the two-symbol table as the single decision
+    /// it is, without the search loop. Returns true for symbol 1.
+    #[inline(always)]
+    pub fn decode_icdf_pair(&mut self, p: u8, ftb: u32) -> bool {
+        let s = (self.rng >> ftb).wrapping_mul(p as u32);
+        let one = self.val < s;
+        if one {
+            self.rng = s;
+        } else {
+            self.val = self.val.wrapping_sub(s);
+            self.rng = self.rng.wrapping_sub(s);
+        }
+        self.normalize_decoder();
+        one
+    }
+
     #[inline(always)]
     pub fn decode_icdf(&mut self, icdf: &[u8], ftb: u32) -> i32 {
         let mut s = self.rng;

@@ -251,8 +251,59 @@ pub fn icwrs(n: u32, _k: u32, y: &[i32]) -> u32 {
     i
 }
 
+/// Whether every `U(n', k')` that decoding a `(n, k)` codeword can ask for is a
+/// table cell. `n'` and `k'` only fall from `n` and `k + 1`, and `k'` is never
+/// used below zero, whatever the codeword: so the smaller argument is at most
+/// `min(n, k + 1)` and the larger at most `max(n, k + 1)`;
+/// the row bases rise (asserted at compile time), so that one cell bounds them
+/// all.
 #[inline(always)]
-pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
+fn pvq_u_in_table(n: u32, k: u32) -> bool {
+    const {
+        let mut r = 1;
+        while r < CELT_PVQ_U_ROW.len() {
+            assert!(CELT_PVQ_U_ROW[r - 1] < CELT_PVQ_U_ROW[r]);
+            r += 1;
+        }
+    }
+    let kp1 = k.saturating_add(1);
+    match CELT_PVQ_U_ROW.get(n.min(kp1) as usize) {
+        Some(&base) => (base as usize).saturating_add(n.max(kp1) as usize) < CELT_PVQ_U_DATA.len(),
+        None => false,
+    }
+}
+
+/// `U(r, c)` for `r <= c`. With `IN_TABLE` the cell is read unchecked, on the
+/// strength of [`pvq_u_in_table`]; without it this is [`pvq_u_ordered`].
+#[inline(always)]
+fn pvq_u_at<const IN_TABLE: bool>(r: u32, c: u32, n: u32, k: u32) -> u32 {
+    if IN_TABLE {
+        debug_assert!(r <= c && r == n.min(k) && c == n.max(k));
+        debug_assert!((CELT_PVQ_U_ROW[r as usize] + c) < CELT_PVQ_U_DATA.len() as u32);
+        // SAFETY: `cwrsi` instantiates `IN_TABLE` only when `pvq_u_in_table`
+        // holds for its (n, k), which bounds the row and the cell of every
+        // lookup it makes (see there).
+        unsafe {
+            let base = *CELT_PVQ_U_ROW.get_unchecked(r as usize);
+            *CELT_PVQ_U_DATA.get_unchecked(base as usize + c as usize)
+        }
+    } else {
+        pvq_u_ordered(r, c, n, k)
+    }
+}
+
+#[inline(always)]
+pub fn cwrsi(n: u32, k: u32, i: u32, y: &mut [i32]) {
+    // One check per codeword instead of two per table lookup.
+    if pvq_u_in_table(n, k) {
+        cwrsi_impl::<true>(n, k, i, y);
+    } else {
+        cwrsi_impl::<false>(n, k, i, y);
+    }
+}
+
+#[inline(always)]
+fn cwrsi_impl<const IN_TABLE: bool>(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
     debug_assert!(k > 0, "cwrsi: k must be > 0");
 
     if n == 1 {
@@ -264,15 +315,16 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
     let mut curr_n = n;
 
     let mut curr_k = k as i32;
-    let mut j = 0usize;
+    // The output walked, not indexed: one range check per codeword.
+    let (head, last_two) = y[..n as usize].split_at_mut(n as usize - 2);
 
-    while curr_n > 2 {
+    for yj in head {
         if curr_k >= curr_n as i32 {
             // "Lots of pulses": every lookup in this arm has a known smaller
             // argument, so none needs the min/max of the generic lookup
             // (`pvq_u_ordered` is the same cell).
             let kp1 = (curr_k + 1) as u32;
-            let p_kp1 = pvq_u_ordered(curr_n, kp1, curr_n, kp1);
+            let p_kp1 = pvq_u_at::<IN_TABLE>(curr_n, kp1, curr_n, kp1);
             let s: i32 = if i >= p_kp1 {
                 i -= p_kp1;
                 -1
@@ -280,7 +332,7 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
                 0
             };
             let k0 = curr_k;
-            let q = pvq_u_ordered(curr_n, curr_n, curr_n, curr_n);
+            let q = pvq_u_at::<IN_TABLE>(curr_n, curr_n, curr_n, curr_n);
             let mut p;
             if q > i {
                 // k walks down from n - 1: here k < n.
@@ -288,7 +340,7 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
                 loop {
                     curr_k -= 1;
                     let kk = curr_k.max(0) as u32;
-                    p = pvq_u_ordered(kk, curr_n, curr_n, kk);
+                    p = pvq_u_at::<IN_TABLE>(kk, curr_n, curr_n, kk);
                     if p <= i || curr_k <= 0 {
                         break;
                     }
@@ -296,30 +348,33 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
             } else {
                 // k stays >= n: the walk starts at k >= n and stops at k == n at
                 // the latest, where p == q <= i.
-                p = pvq_u_ordered(curr_n, curr_k as u32, curr_n, curr_k as u32);
+                p = pvq_u_at::<IN_TABLE>(curr_n, curr_k as u32, curr_n, curr_k as u32);
                 while p > i && curr_k > 0 {
                     curr_k -= 1;
                     p = if curr_k >= curr_n as i32 {
-                        pvq_u_ordered(curr_n, curr_k as u32, curr_n, curr_k as u32)
+                        pvq_u_at::<IN_TABLE>(curr_n, curr_k as u32, curr_n, curr_k as u32)
                     } else {
-                        celt_pvq_u_lookup(curr_n, curr_k as u32)
+                        pvq_u_at::<IN_TABLE>(curr_k as u32, curr_n, curr_n, curr_k as u32)
                     };
                 }
             }
 
             i -= p;
             let val = k0 - curr_k;
-            y[j] = (val + s) ^ s;
+            *yj = (val + s) ^ s;
         } else {
             // "Lots of dimensions": here 0 <= k < n, so k and k + 1 are the
             // smaller arguments (see `pvq_u_ordered`).
-            let p_k = pvq_u_ordered(curr_k as u32, curr_n, curr_k as u32, curr_n);
-            let kp1 = (curr_k + 1) as u32;
-            let p_kp1 = pvq_u_ordered(kp1, curr_n, kp1, curr_n);
+            // `max(0)`: a codeword past V(n, k), or an (n, k) the table has no
+            // cells for, can walk k to -1. No Opus stream codes either, but
+            // this is what bounds the row for every caller.
+            let ck = curr_k.max(0) as u32;
+            let p_k = pvq_u_at::<IN_TABLE>(ck, curr_n, ck, curr_n);
+            let kp1 = ck + 1;
+            let p_kp1 = pvq_u_at::<IN_TABLE>(kp1, curr_n, kp1, curr_n);
             if p_k <= i && i < p_kp1 {
                 i -= p_k;
-                y[j] = 0;
-                j += 1;
+                *yj = 0;
                 curr_n -= 1;
                 continue;
             }
@@ -335,16 +390,15 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
             loop {
                 curr_k -= 1;
                 let kk = curr_k.max(0) as u32;
-                p = pvq_u_ordered(kk, curr_n, kk, curr_n);
+                p = pvq_u_at::<IN_TABLE>(kk, curr_n, kk, curr_n);
                 if p <= i || curr_k <= 0 {
                     break;
                 }
             }
             i -= p;
             let val = k0 - curr_k;
-            y[j] = (val + s) ^ s;
+            *yj = (val + s) ^ s;
         }
-        j += 1;
         curr_n -= 1;
     }
 
@@ -360,11 +414,10 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
     if curr_k > 0 {
         i -= 2 * curr_k as u32 - 1;
     }
-    y[j] = ((k0 - curr_k) + s2) ^ s2;
-    j += 1;
+    last_two[0] = ((k0 - curr_k) + s2) ^ s2;
 
     let s1 = -(i as i32);
-    y[j] = (curr_k + s1) ^ s1;
+    last_two[1] = (curr_k + s1) ^ s1;
 }
 
 #[inline(always)]
@@ -2416,5 +2469,108 @@ mod libopus_ref {
                 e[0]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cwrsi_table_tests {
+    use super::*;
+
+    /// `cwrsi` is public and safe: for ANY codeword and any admitted (n, k),
+    /// coded by Opus or not, no lookup may leave the table. Arithmetic overflow
+    /// panics are fine (the checked decoder has them too); the debug assertions
+    /// in `pvq_u_at` are not.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn in_table_reads_hold_for_hostile_codewords() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut bad = None;
+        let mut st = 0x2545_f491u32;
+        'all: for n in 2..=MAX_PVQ_N as u32 {
+            for k in 1..=MAX_PVQ_K as u32 {
+                if !pvq_u_in_table(n, k) {
+                    continue;
+                }
+                for t in 0..8u32 {
+                    st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let i = [u32::MAX, u32::MAX / 2, 1, 0]
+                        .get(t as usize)
+                        .copied()
+                        .unwrap_or(st);
+                    let run = std::panic::catch_unwind(|| {
+                        let mut y = vec![0i32; n as usize];
+                        cwrsi_impl::<true>(n, k, i, &mut y);
+                    });
+                    if let Err(e) = run {
+                        let m = e.downcast_ref::<String>().cloned();
+                        let m = m.or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()));
+                        let m = m.unwrap_or_default();
+                        if !m.contains("overflow") {
+                            bad = Some(format!("n={n} k={k} i={i}: {m}"));
+                            break 'all;
+                        }
+                    }
+                }
+            }
+        }
+        std::panic::set_hook(hook);
+        assert_eq!(bad, None);
+    }
+
+    /// For every (n, k) the entry check admits, the unchecked-cell decoder
+    /// equals the checked one at the first, last and scattered codewords. In a
+    /// debug build `pvq_u_at` also re-checks every cell it reads.
+    #[test]
+    fn in_table_decode_matches_checked() {
+        let mut st = 0x9e37_79b9u32;
+        let (mut admitted, mut refused) = (0u32, 0u32);
+        // V(n, k) from its recurrence, independent of the table (saturated
+        // well above 2^32). Pairs that leave 32 bits are never coded, and the
+        // table has no meaningful cell for them.
+        let mut v_prev = [2u64; MAX_PVQ_K + 1]; // V(1, k) = 2, V(n, 0) = 1
+        v_prev[0] = 1;
+        for n in 2..=MAX_PVQ_N as u32 {
+            let mut v_row = [1u64; MAX_PVQ_K + 1];
+            for k in 1..=MAX_PVQ_K {
+                v_row[k] = (v_prev[k] + v_row[k - 1] + v_prev[k - 1]).min(1 << 40);
+            }
+            v_prev = v_row;
+            for k in 1..=MAX_PVQ_K as u32 {
+                if !pvq_u_in_table(n, k) {
+                    refused += 1;
+                    continue;
+                }
+                let v = v_row[k as usize];
+                // Coded pairs only: a 32-bit count, and the largest cell inside
+                // its own row (the data has no cells for the others).
+                let (r, c) = (n.min(k + 1) as usize, n.max(k + 1));
+                let row_end = CELT_PVQ_U_ROW
+                    .get(r + 1)
+                    .map_or(CELT_PVQ_U_DATA.len() as u32, |&b| b + r as u32 + 1);
+                if v > u64::from(u32::MAX) || CELT_PVQ_U_ROW[r] + c >= row_end {
+                    continue;
+                }
+                admitted += 1;
+                let (mut a, mut b) = (vec![0i32; n as usize], vec![0i32; n as usize]);
+                for t in 0..6u32 {
+                    st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let i = match t {
+                        0 => 0,
+                        1 => (v - 1) as u32,
+                        _ => (u64::from(st) % v) as u32,
+                    };
+                    cwrsi_impl::<true>(n, k, i, &mut a);
+                    cwrsi_impl::<false>(n, k, i, &mut b);
+                    assert_eq!(a, b, "n={n} k={k} i={i}");
+                    let sum: i32 = a.iter().map(|x| x.abs()).sum();
+                    assert_eq!(sum, k as i32, "n={n} k={k} i={i}");
+                }
+            }
+        }
+        assert!(
+            admitted > 400 && refused > 0,
+            "{admitted} admitted, {refused} refused"
+        );
     }
 }
