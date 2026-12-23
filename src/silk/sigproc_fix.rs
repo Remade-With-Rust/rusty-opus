@@ -3,6 +3,9 @@ use crate::silk::macros::*;
 
 #[inline]
 pub fn silk_k2a_q16(a_q24: &mut [i32], rc_q16: &[i32], order: usize) {
+    // `n` and `k - n - 1` are below `k < order`: with the lengths bounded once,
+    // every access in the recursion is provably in range.
+    assert!(order <= a_q24.len() && order <= rc_q16.len());
     for k in 0..order {
         let rc = rc_q16[k];
         for n in 0..((k + 1) >> 1) {
