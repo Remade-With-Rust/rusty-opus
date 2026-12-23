@@ -264,9 +264,10 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
     let mut curr_n = n;
 
     let mut curr_k = k as i32;
-    let mut j = 0usize;
+    // The output walked, not indexed: one range check per codeword.
+    let (head, last_two) = y[..n as usize].split_at_mut(n as usize - 2);
 
-    while curr_n > 2 {
+    for yj in head {
         if curr_k >= curr_n as i32 {
             // "Lots of pulses": every lookup in this arm has a known smaller
             // argument, so none needs the min/max of the generic lookup
@@ -309,7 +310,7 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
 
             i -= p;
             let val = k0 - curr_k;
-            y[j] = (val + s) ^ s;
+            *yj = (val + s) ^ s;
         } else {
             // "Lots of dimensions": here 0 <= k < n, so k and k + 1 are the
             // smaller arguments (see `pvq_u_ordered`).
@@ -318,8 +319,7 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
             let p_kp1 = pvq_u_ordered(kp1, curr_n, kp1, curr_n);
             if p_k <= i && i < p_kp1 {
                 i -= p_k;
-                y[j] = 0;
-                j += 1;
+                *yj = 0;
                 curr_n -= 1;
                 continue;
             }
@@ -342,9 +342,8 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
             }
             i -= p;
             let val = k0 - curr_k;
-            y[j] = (val + s) ^ s;
+            *yj = (val + s) ^ s;
         }
-        j += 1;
         curr_n -= 1;
     }
 
@@ -360,11 +359,10 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
     if curr_k > 0 {
         i -= 2 * curr_k as u32 - 1;
     }
-    y[j] = ((k0 - curr_k) + s2) ^ s2;
-    j += 1;
+    last_two[0] = ((k0 - curr_k) + s2) ^ s2;
 
     let s1 = -(i as i32);
-    y[j] = (curr_k + s1) ^ s1;
+    last_two[1] = (curr_k + s1) ^ s1;
 }
 
 #[inline(always)]
