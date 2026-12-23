@@ -606,26 +606,74 @@ unsafe fn mdct_backward_pre_rotation_avx(
     // skipped products could only have chosen the sign of that zero, which the
     // de-emphasis bias removes.)
     let (lo, hi) = (coded.0.min(n2), coded.1.min(n2));
-    let first = (lo.div_ceil(2)).min((n2 - hi).div_ceil(2)).min(n4);
-    let last = (hi.div_ceil(2)).max((n2 - lo).div_ceil(2)).clamp(first, n4);
+    // Element ranges with a nonzero 2i (`a`) and a nonzero n2 - 1 - 2i (`b`).
+    let a = (lo.div_ceil(2).min(n4), hi.div_ceil(2).min(n4));
+    let b = ((n2 - hi).div_ceil(2).min(n4), (n2 - lo).div_ceil(2).min(n4));
+    let (first, last) = (a.0.min(b.0), a.1.max(b.1));
+    let (mid0, mid1) = (a.0.max(b.0).min(last), a.1.min(b.1).max(first));
     let zero = KissCpx::new(0.0, 0.0);
     for &rev in bitrev[..first].iter().chain(&bitrev[last..n4]) {
         f2[rev as usize] = zero;
     }
-    // The table inputs walked zipped after one range check each; the two
-    // strided input reads and the scatter keep their checks.
+    if mid0 > mid1 {
+        // The two spans do not meet: no element has both inputs (not a layout
+        // Opus codes); take the general form over the whole range.
+        pre_rotate::<true, true>(input, f2, trig, bitrev, n4, n2, stride, first..last);
+        return;
+    }
+    // Between them, the edges have one nonzero input and the middle has both.
+    if a.0 < b.0 {
+        pre_rotate::<true, false>(input, f2, trig, bitrev, n4, n2, stride, first..mid0);
+    } else {
+        pre_rotate::<false, true>(input, f2, trig, bitrev, n4, n2, stride, first..mid0);
+    }
+    pre_rotate::<true, true>(input, f2, trig, bitrev, n4, n2, stride, mid0..mid1);
+    if a.1 > b.1 {
+        pre_rotate::<true, false>(input, f2, trig, bitrev, n4, n2, stride, mid1..last);
+    } else {
+        pre_rotate::<false, true>(input, f2, trig, bitrev, n4, n2, stride, mid1..last);
+    }
+}
+
+/// Inverse-MDCT pre-rotation of elements `range`. `X1` / `X2`: whether
+/// coefficients `2i` / `n2 - 1 - 2i` can be nonzero there; a product with a
+/// known zero is dropped (which can only change the sign of a zero result).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn pre_rotate<const X1: bool, const X2: bool>(
+    input: &[f32],
+    f2: &mut [KissCpx],
+    trig: &[f32],
+    bitrev: &[i16],
+    n4: usize,
+    n2: usize,
+    stride: usize,
+    range: core::ops::Range<usize>,
+) {
+    // The table inputs walked zipped after one range check each; the strided
+    // input reads and the scatter keep their checks.
     let (t0s, t1s) = trig[..2 * n4].split_at(n4);
-    let tables = bitrev[first..last]
+    let tables = bitrev[range.clone()]
         .iter()
-        .zip(&t0s[first..last])
-        .zip(&t1s[first..last]);
-    for (i, ((&rev, &t0), &t1)) in (first..last).zip(tables) {
-        let x1 = input[2 * i * stride];
-        let x2 = input[stride * (n2 - 1 - 2 * i)];
-
-        let yr = x2 * t0 + x1 * t1;
-        let yi = x1 * t0 - x2 * t1;
-
+        .zip(&t0s[range.clone()])
+        .zip(&t1s[range.clone()]);
+    for (i, ((&rev, &t0), &t1)) in range.zip(tables) {
+        let (yr, yi) = match (X1, X2) {
+            (true, true) => {
+                let x1 = input[2 * i * stride];
+                let x2 = input[stride * (n2 - 1 - 2 * i)];
+                (x2 * t0 + x1 * t1, x1 * t0 - x2 * t1)
+            }
+            (true, false) => {
+                let x1 = input[2 * i * stride];
+                (x1 * t1, x1 * t0)
+            }
+            (false, true) => {
+                let x2 = input[stride * (n2 - 1 - 2 * i)];
+                (x2 * t0, -(x2 * t1))
+            }
+            (false, false) => (0.0, 0.0),
+        };
         f2[rev as usize] = KissCpx::new(yi, yr);
     }
 }
@@ -1462,6 +1510,62 @@ mod isa_oracle {
                     out.iter().flat_map(|v| [v.r, v.i]).collect::<Vec<f32>>()
                 });
                 close_slices(&s, &c, &format!("opus_fft nfft={nfft}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod coded_span_tests {
+    use super::*;
+
+    /// Telling the inverse MDCT which coefficients are zero must not change a
+    /// value (`==`, so a zero of either sign passes): every size and stride,
+    /// spans with odd edges, empty ones, and ones no element straddles.
+    #[test]
+    fn known_zero_span_matches_full_transform() {
+        let m = crate::modes::default_mode();
+        let mut st = 0x1357_9bdfu32;
+        for (shift, stride) in [
+            (0usize, 1usize),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (3, 8),
+            (3, 4),
+            (3, 2),
+        ] {
+            let n2 = (m.mdct.n >> shift) / 2;
+            let edges = [0, 1, 7, n2 / 8 + 1, n2 / 3, n2 / 2 - 1, n2 / 2, n2 / 2 + 3];
+            let ends = [n2 / 6, n2 / 2 + 1, n2 * 5 / 6, n2 - 3, n2 - 1, n2, n2 + 9];
+            for lo in edges {
+                for hi in ends.into_iter().filter(|&h| h >= lo) {
+                    let mut x = vec![0.0f32; n2 * stride];
+                    for k in lo..hi.min(n2) {
+                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        x[k * stride] = (st >> 8) as f32 / 65_536.0 - 128.0;
+                    }
+                    let run = |coded| {
+                        let mut out = vec![0.25f32; n2 + m.overlap];
+                        let mut scratch = MdctScratch::default();
+                        m.mdct.backward_with(
+                            &mut scratch,
+                            &x,
+                            &mut out,
+                            m.window,
+                            m.overlap,
+                            shift,
+                            stride,
+                            coded,
+                        );
+                        out
+                    };
+                    assert_eq!(
+                        run((lo, hi)),
+                        run((0, usize::MAX)),
+                        "{shift} {stride} {lo}..{hi}"
+                    );
+                }
             }
         }
     }
