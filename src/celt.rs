@@ -3743,18 +3743,16 @@ impl CeltDecoder {
                     ..channel_mem_offset + out_syn_idx + frame_size]
                     .copy_from_slice(pcm_frame);
             }
-            let mut new_mem = [0.0f32; COMBFILTER_MAXPERIOD];
+            // The newest COMBFILTER_MAXPERIOD samples, written straight into
+            // prefilter_mem (was: a zeroed 4 KB staging buffer, then a copy).
+            let pm =
+                &mut self.prefilter_mem[c * COMBFILTER_MAXPERIOD..(c + 1) * COMBFILTER_MAXPERIOD];
             if frame_size >= COMBFILTER_MAXPERIOD {
-                new_mem.copy_from_slice(&pcm_frame[frame_size - COMBFILTER_MAXPERIOD..frame_size]);
+                pm.copy_from_slice(&pcm_frame[frame_size - COMBFILTER_MAXPERIOD..frame_size]);
             } else {
-                new_mem[..COMBFILTER_MAXPERIOD - frame_size].copy_from_slice(
-                    &self.prefilter_mem
-                        [c * COMBFILTER_MAXPERIOD + frame_size..(c + 1) * COMBFILTER_MAXPERIOD],
-                );
-                new_mem[COMBFILTER_MAXPERIOD - frame_size..].copy_from_slice(pcm_frame);
+                pm.copy_within(frame_size..COMBFILTER_MAXPERIOD, 0);
+                pm[COMBFILTER_MAXPERIOD - frame_size..].copy_from_slice(pcm_frame);
             }
-            self.prefilter_mem[c * COMBFILTER_MAXPERIOD..(c + 1) * COMBFILTER_MAXPERIOD]
-                .copy_from_slice(&new_mem);
 
             let coef = mode.preemph[0];
             let mut m = self.preemph_mem[c];
