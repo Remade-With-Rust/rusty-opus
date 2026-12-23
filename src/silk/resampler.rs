@@ -764,6 +764,11 @@ fn interpol_fir2_scalar(
 /// `silk_SMULWB` on eight lanes, in 32-bit arithmetic: with `a = hi * 2^16 +
 /// lo` (`lo` in `0..65536`), `floor(a * c / 2^16) = hi * c + floor(lo * c /
 /// 2^16)` exactly, and neither product leaves `i32` for an `i16` `c`.
+///
+/// # Safety
+///
+/// The CPU must support AVX2 (`crate::isa::avx2()`). Register operations only:
+/// no memory is touched.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]

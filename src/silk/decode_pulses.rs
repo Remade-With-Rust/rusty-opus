@@ -153,10 +153,11 @@ pub fn silk_decode_pulses(
 
     for i in 0..iter {
         let start = i * SHELL_CODEC_FRAME_LENGTH;
-        let block: &mut [i16; SHELL_CODEC_FRAME_LENGTH] = (&mut pulses
-            [start..start + SHELL_CODEC_FRAME_LENGTH])
-            .try_into()
-            .unwrap();
+        // `pulses` is the decoder's own frame buffer, a whole number of
+        // blocks long, so this never stops early.
+        let Some(block) = pulses[start..].first_chunk_mut::<SHELL_CODEC_FRAME_LENGTH>() else {
+            break;
+        };
         if sum_pulses[i] > 0 {
             silk_shell_decoder(block, ps_range_dec, sum_pulses[i]);
         } else {
