@@ -2223,6 +2223,26 @@ pub struct OpusDecoder {
     transition_pcm: Option<Vec<f32>>,
 }
 
+/// Write one channel of 16-bit PCM as `f32 / 32768` to `out[first + i * stride]`,
+/// `stride` being the channel count (1 or 2). Samples past the end of `out` are
+/// dropped. One range check per call: the output is walked in frames.
+#[inline]
+fn write_pcm_channel(out: &mut [f32], first: usize, stride: usize, pcm: &[i16]) {
+    let Some(out) = out.get_mut(first..) else {
+        return;
+    };
+    if stride == 1 {
+        for (o, &v) in out.iter_mut().zip(pcm) {
+            *o = f32::from(v) / 32768.0;
+        }
+    } else {
+        // A last partial frame still holds this channel's cell (index 0).
+        for (frame, &v) in out.chunks_mut(stride).zip(pcm) {
+            frame[0] = f32::from(v) / 32768.0;
+        }
+    }
+}
+
 impl OpusDecoder {
     ///
     /// # Errors
@@ -3039,24 +3059,19 @@ impl OpusDecoder {
                                 &self.silk_dec.l_out[..decoded_samples],
                                 decoded_samples as i32,
                             );
-                            for i in 0..out_len {
-                                let idx = base + i * 2;
-                                if idx < output.len() {
-                                    output[idx] = self.w_pcm_resampled[i] as f32 / 32768.0;
-                                }
-                            }
+                            write_pcm_channel(output, base, 2, &self.w_pcm_resampled[..out_len]);
                             // Right (reuse the scratch)
                             self.silk_resampler_r.process(
                                 &mut self.w_pcm_resampled[..out_len],
                                 &self.silk_dec.r_out[..decoded_samples],
                                 decoded_samples as i32,
                             );
-                            for i in 0..out_len {
-                                let idx = base + i * 2 + 1;
-                                if idx < output.len() {
-                                    output[idx] = self.w_pcm_resampled[i] as f32 / 32768.0;
-                                }
-                            }
+                            write_pcm_channel(
+                                output,
+                                base + 1,
+                                2,
+                                &self.w_pcm_resampled[..out_len],
+                            );
                             out_len
                         } else {
                             let out_len = (decoded_samples as f64 * ratio) as usize;
@@ -3073,15 +3088,14 @@ impl OpusDecoder {
                                     decoded_samples as i32,
                                 );
                             }
-                            for i in 0..out_len {
-                                let v = self.w_pcm_resampled[i] as f32 / 32768.0;
-                                for ch in 0..self.channels {
-                                    let idx = base + i * self.channels + ch;
-                                    if idx < output.len() {
-                                        output[idx] = v;
-                                    }
-                                }
-                            }
+                            // Channel 0 only: with stereo output, channel 1 is
+                            // written by its own resampler just below.
+                            write_pcm_channel(
+                                output,
+                                base,
+                                self.channels,
+                                &self.w_pcm_resampled[..out_len],
+                            );
                             // Stereo output, mono packet: also run the mono signal
                             // through the RIGHT-channel resampler so its state stays
                             // continuous for the next stereo packet (libopus
@@ -3093,12 +3107,12 @@ impl OpusDecoder {
                                     &self.w_pcm_i16[1..1 + decoded_samples],
                                     decoded_samples as i32,
                                 );
-                                for i in 0..out_len {
-                                    let idx = base + i * 2 + 1;
-                                    if idx < output.len() {
-                                        output[idx] = self.w_pcm_resampled[i] as f32 / 32768.0;
-                                    }
-                                }
+                                write_pcm_channel(
+                                    output,
+                                    base + 1,
+                                    2,
+                                    &self.w_pcm_resampled[..out_len],
+                                );
                             }
                             out_len
                         };
@@ -3368,7 +3382,8 @@ impl OpusDecoder {
                     }
 
                     let silk_out_len = sub_frame_size * self.channels;
-                    self.w_silk_out[..silk_out_len].fill(0.0);
+                    // Cells the conversions below write; only the rest is zeroed.
+                    let mut silk_written = 0usize;
                     if ret > 0 {
                         let decoded_samples = ret as usize;
                         if decoded_samples >= 2 {
@@ -3387,30 +3402,36 @@ impl OpusDecoder {
                                 &self.silk_dec.l_out[..decoded_samples],
                                 decoded_samples as i32,
                             );
-                            for i in 0..out_len {
-                                self.w_silk_out[i * 2] = self.w_pcm_resampled[i] as f32 / 32768.0;
-                            }
+                            write_pcm_channel(
+                                &mut self.w_silk_out,
+                                0,
+                                2,
+                                &self.w_pcm_resampled[..out_len],
+                            );
                             self.silk_resampler_r.process(
                                 &mut self.w_pcm_resampled[..out_len],
                                 &self.silk_dec.r_out[..decoded_samples],
                                 decoded_samples as i32,
                             );
-                            for i in 0..out_len {
-                                self.w_silk_out[i * 2 + 1] =
-                                    self.w_pcm_resampled[i] as f32 / 32768.0;
-                            }
+                            write_pcm_channel(
+                                &mut self.w_silk_out,
+                                1,
+                                2,
+                                &self.w_pcm_resampled[..out_len],
+                            );
                         } else {
                             self.silk_resampler.process(
                                 &mut self.w_pcm_resampled[..out_len],
                                 &self.w_pcm_i16[1..1 + decoded_samples],
                                 decoded_samples as i32,
                             );
-                            for i in 0..out_len {
-                                let v = self.w_pcm_resampled[i] as f32 / 32768.0;
-                                for ch in 0..self.channels {
-                                    self.w_silk_out[i * self.channels + ch] = v;
-                                }
-                            }
+                            // Channel 0 only, as in the SILK arm.
+                            write_pcm_channel(
+                                &mut self.w_silk_out,
+                                0,
+                                self.channels,
+                                &self.w_pcm_resampled[..out_len],
+                            );
                             // Mono packet, stereo output: keep the right-channel
                             // resampler continuous (libopus dec_API.c:351-355).
                             if self.channels == 2 {
@@ -3419,13 +3440,17 @@ impl OpusDecoder {
                                     &self.w_pcm_i16[1..1 + decoded_samples],
                                     decoded_samples as i32,
                                 );
-                                for i in 0..out_len {
-                                    self.w_silk_out[i * 2 + 1] =
-                                        self.w_pcm_resampled[i] as f32 / 32768.0;
-                                }
+                                write_pcm_channel(
+                                    &mut self.w_silk_out,
+                                    1,
+                                    2,
+                                    &self.w_pcm_resampled[..out_len],
+                                );
                             }
                         }
+                        silk_written = out_len * self.channels;
                     }
+                    self.w_silk_out[silk_written..silk_out_len].fill(0.0);
 
                     // --- Opus redundancy layer, hybrid form (opus_decoder.c) ---
                     // redundancy = bit(12); if set: celt_to_silk = bit(1),
