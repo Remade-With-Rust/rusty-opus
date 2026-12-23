@@ -1,5 +1,54 @@
 # Changelog
 
+## [1.2.2](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.1...v1.2.2) - 2026-12-23
+
+### Fixed
+
+- *(mdct)* known-zero span used by the AVX kernel only; no dead code elsewhere
+
+### Other
+
+- serde_json 1.0.157 (dev-dependency advisories); UNSAFE.md line numbers
+- no unwrap on the pulse decode path; smulwb_x8 safety contract; UNSAFE.md
+- *(mdct)* single-input rotations at the edges of the coded span
+- *(mdct)* the inverse pre-rotation skips coefficients known to be zero
+- *(pvq)* one table check per codeword in cwrsi
+- *(silk-dec)* sign bits decoded as the two-symbol decision they are
+- *(silk-dec)* excitation built in a register, stored once
+- *(pvq)* cwrsi walks its output instead of indexing it
+- *(dec)* hybrid CELT interleave and band mix walked zipped
+- *(resampler)* 2x-upsampler batch scratch kept, not zeroed
+- *(dec)* SILK output converted through one walked helper
+- *(silk-dec)* LPC synthesis through the shared prediction kernel
+- safety comments and a duplicate allow, for clippy -D warnings
+- *(silk-dec)* inline the shell-code split
+- *(bands)* lowband scratch owned by the codec, not zeroed per call
+- *(celt-dec)* comb-filter history written straight into prefilter_mem
+- *(celt-dec)* saturate the synthesis and copy it out in one pass
+- *(celt-dec)* de-emphasis writes a per-channel output window
+- *(fft)* radix-3 and radix-4 butterflies over row slices cut once
+- *(fft)* radix-5 butterfly over five row slices cut once per group
+- *(mdct)* inverse post-rotation with one range check per buffer
+- *(mdct)* inverse pre-rotation reads its tables zipped
+- eight-lane select max for the per-frame silence checks
+- *(silk)* bound the K2A lengths once
+- *(silk)* bound the Schur order once
+- *(mdct)* forward post-rotation reads its inputs zipped
+- *(mdct)* forward pre-rotation walks its inputs zipped
+- *(analysis)* tonality FFT buffers written once, not zeroed first
+- *(analysis)* downmix scratch kept in the analysis state, not zeroed per call
+- *(silk-nlsf)* cut the per-coefficient inputs to the order once
+- *(silk-nlsf)* one range check per coefficient for the rate table
+- *(nsq)* LPC prediction with the order as a constant (16 and 10)
+- *(nsq)* shaping filter with the order as a constant for the common orders
+- *(hp_cutoff)* no clamp before the saturating f32 -> i16 cast
+- *(resampler)* down2 all-pass states in locals, input walked in pairs
+- *(resampler)* AVX2 36-tap down-FIR, the output loop inside the kernel
+- *(celt-enc)* drop the frame-level resynthesis nothing reads
+- 178,373 active installs
+- 177,431 active installs
+- 153,603 active installs
+
 ## [1.2.1](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.0...v1.2.1) - 2026-11-23
 
 ### Other
