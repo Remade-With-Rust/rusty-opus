@@ -962,27 +962,28 @@ unsafe fn kf_bfly5_avx_inner(
         let mut tw2 = 0usize;
         let mut tw3 = 0usize;
         let mut tw4 = 0usize;
+        // The group's five rows as slices of length m, cut once: `[u]` with
+        // u < m is then provably in range in each (was a check per access).
+        let g = &mut fout[base..base + 5 * m];
+        let (r0, rest) = g.split_at_mut(m);
+        let (r1, rest) = rest.split_at_mut(m);
+        let (r2, rest) = rest.split_at_mut(m);
+        let (r3, r4) = rest.split_at_mut(m);
 
         for u in 0..m {
-            let idx0 = base + u;
-            let idx1 = idx0 + m;
-            let idx2 = idx0 + 2 * m;
-            let idx3 = idx0 + 3 * m;
-            let idx4 = idx0 + 4 * m;
+            let scratch0 = r0[u];
 
-            let scratch0 = fout[idx0];
-
-            let scratch1 = c_mul(&fout[idx1], &twiddles[tw1]);
-            let scratch2 = c_mul(&fout[idx2], &twiddles[tw2]);
-            let scratch3 = c_mul(&fout[idx3], &twiddles[tw3]);
-            let scratch4 = c_mul(&fout[idx4], &twiddles[tw4]);
+            let scratch1 = c_mul(&r1[u], &twiddles[tw1]);
+            let scratch2 = c_mul(&r2[u], &twiddles[tw2]);
+            let scratch3 = c_mul(&r3[u], &twiddles[tw3]);
+            let scratch4 = c_mul(&r4[u], &twiddles[tw4]);
 
             let scratch7 = c_add(&scratch1, &scratch4);
             let scratch10 = c_sub(&scratch1, &scratch4);
             let scratch8 = c_add(&scratch2, &scratch3);
             let scratch9 = c_sub(&scratch2, &scratch3);
 
-            fout[idx0] = KissCpx::new(
+            r0[u] = KissCpx::new(
                 scratch0.r + scratch7.r + scratch8.r,
                 scratch0.i + scratch7.i + scratch8.i,
             );
@@ -997,8 +998,8 @@ unsafe fn kf_bfly5_avx_inner(
                 -(scratch10.r * ya.i + scratch9.r * yb.i),
             );
 
-            fout[idx1] = c_sub(&scratch5, &scratch6);
-            fout[idx4] = c_add(&scratch5, &scratch6);
+            r1[u] = c_sub(&scratch5, &scratch6);
+            r4[u] = c_add(&scratch5, &scratch6);
 
             let scratch11 = KissCpx::new(
                 scratch0.r + scratch7.r * yb.r + scratch8.r * ya.r,
@@ -1010,8 +1011,8 @@ unsafe fn kf_bfly5_avx_inner(
                 scratch10.r * yb.i - scratch9.r * ya.i,
             );
 
-            fout[idx2] = c_add(&scratch11, &scratch12);
-            fout[idx3] = c_sub(&scratch11, &scratch12);
+            r2[u] = c_add(&scratch11, &scratch12);
+            r3[u] = c_sub(&scratch11, &scratch12);
 
             tw1 += fstride;
             tw2 += stride2;
