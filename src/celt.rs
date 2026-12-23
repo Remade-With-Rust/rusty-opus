@@ -3762,10 +3762,12 @@ impl CeltDecoder {
             let mut m = self.preemph_mem[c];
             const VERY_SMALL: f32 = 1e-30f32;
             if ds == 1 {
-                for i in 0..frame_size {
-                    let x = pcm_frame[i];
+                // This channel's output window cut once and zipped with the
+                // input: no bounds check per sample.
+                let out = &mut pcm[c * frame_size..(c + 1) * frame_size];
+                for (o, &x) in out.iter_mut().zip(&pcm_frame[..frame_size]) {
                     let val = (x + VERY_SMALL + m).clamp(-SIG_SAT, SIG_SAT);
-                    pcm[c * frame_size + i] = val * (1.0 / 32768.0);
+                    *o = val * (1.0 / 32768.0);
                     m = val * coef;
                 }
             } else {
