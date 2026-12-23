@@ -379,6 +379,8 @@ pub struct TonalityAnalysisState {
     /// in the same call, so it lives here instead of being zeroed per call.
     downmix_tmp: [f32; 960],
     downmix_tmp3x: [f32; 960],
+    /// The tonality FFT's output, fully written by each analysis.
+    fft_scratch: [KissCpx; 480],
     info: [AnalysisInfo; DETECT_SIZE],
 }
 
@@ -416,6 +418,7 @@ impl TonalityAnalysisState {
             downmix_state: [0.0; 3],
             downmix_tmp: [0.0; 960],
             downmix_tmp3x: [0.0; 960],
+            fft_scratch: [KissCpx::new(0.0, 0.0); 480],
             info: [AnalysisInfo::default(); DETECT_SIZE],
         }
     }
@@ -647,16 +650,20 @@ fn tonality_analysis(
     let silence_thresh = 1.0f32 / (1i64 << lsb_depth) as f32;
     let is_silence = tonal.inmem.iter().fold(0.0f32, |m, &v| m.max(v.abs())) <= silence_thresh;
 
-    let mut fft_in = [KissCpx::new(0.0, 0.0); N];
-    let mut fft_out = [KissCpx::new(0.0, 0.0); N];
+    // Each element written once (was: a zeroed 480-entry array, then every
+    // entry overwritten). Element N-1-i takes the window's i-th tap.
+    let fft_in: [KissCpx; N] = core::array::from_fn(|k| {
+        if k < N2 {
+            let w = ANALYSIS_WINDOW[k];
+            KissCpx::new(w * tonal.inmem[k], w * tonal.inmem[N2 + k])
+        } else {
+            let i = N - 1 - k;
+            let w = ANALYSIS_WINDOW[i];
+            KissCpx::new(w * tonal.inmem[N - i - 1], w * tonal.inmem[N + N2 - i - 1])
+        }
+    });
     let mut tonality = [0.0f32; 240];
     let mut noisiness = [0.0f32; 240];
-    for i in 0..N2 {
-        let w = ANALYSIS_WINDOW[i];
-        fft_in[i] = KissCpx::new(w * tonal.inmem[i], w * tonal.inmem[N2 + i]);
-        fft_in[N - i - 1] =
-            KissCpx::new(w * tonal.inmem[N - i - 1], w * tonal.inmem[N + N2 - i - 1]);
-    }
     tonal
         .inmem
         .copy_within(ANALYSIS_BUF_SIZE - 240..ANALYSIS_BUF_SIZE, 0);
@@ -687,11 +694,14 @@ fn tonality_analysis(
 
     // opus_fft: scale in the bitrev input copy, then in-place FFT.
     let scale = kfft.scale();
+    // The bit-reversal is a permutation of 0..N, so the scatter writes every
+    // entry: the state's scratch needs no clearing.
+    let fft_out = &mut tonal.fft_scratch;
     for (i, v) in fft_in.iter().enumerate() {
         fft_out[kfft.bitrev[i] as usize] = KissCpx::new(scale * v.r, scale * v.i);
     }
-    opus_fft_impl(kfft, &mut fft_out);
-    let out = &fft_out;
+    opus_fft_impl(kfft, fft_out);
+    let out = &tonal.fft_scratch;
 
     let info_idx = write_pos_now;
     if out[0].r.is_nan() {
