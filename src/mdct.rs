@@ -527,16 +527,16 @@ unsafe fn mdct_pre_rotation_avx(
     n4: usize,
     scale: f32,
 ) {
-    for i in 0..n4 {
-        let re = f[2 * i];
-        let im = f[2 * i + 1];
-        let t0 = trig[i];
-        let t1 = trig[n4 + i];
-
+    // Inputs walked zipped after one range check each; only the scatter's
+    // table-driven index into `f2` is still checked per element.
+    let (t0s, t1s) = trig[..2 * n4].split_at(n4);
+    let ins = f[..2 * n4].chunks_exact(2);
+    for (((p, &t0), &t1), &rev) in ins.zip(t0s).zip(t1s).zip(&bitrev[..n4]) {
+        let (re, im) = (p[0], p[1]);
         let yr = re * t0 - im * t1;
         let yi = im * t0 + re * t1;
 
-        f2[bitrev[i] as usize] = KissCpx::new(yr * scale, yi * scale);
+        f2[rev as usize] = KissCpx::new(yr * scale, yi * scale);
     }
 }
 
