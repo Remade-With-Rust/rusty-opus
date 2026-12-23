@@ -2,12 +2,27 @@
 
 ## [1.2.2](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.1...v1.2.2) - 2026-12-23
 
-### Fixed
+### Performance
 
-- *(mdct)* known-zero span used by the AVX kernel only; no dead code elsewhere
+Fewer instructions in every encode and decode path, with output byte-identical to 1.2.1
+(304 encodes and 2,508 decodes compared, 0 differences). callgrind instruction counts, `tools/ir/measure.sh`:
+
+| instrument | encode | decode |
+|---|---:|---:|
+| SILK | −3.1% | −19.3% |
+| hybrid | −5.6% | −23.4% |
+| CELT stereo | −17.4% | −17.1% |
+| CELT mono | −4.9% | −15.1% |
+| mixed | −5.3% | −17.2% |
+
+The largest pieces: the encoder no longer resynthesises each CELT frame into a buffer nothing reads; an
+AVX2 36-tap down-FIR in the resampler; the SILK decoder's LPC synthesis shares the encoder's prediction
+kernel; one PCM write helper for the SILK and hybrid outputs; one table check per PVQ codeword; and the
+inverse MDCT skips coefficients the band layout knows are zero. These are instruction counts, not wall time.
 
 ### Other
 
+- *(mdct)* known-zero span used by the AVX kernel only; no dead code elsewhere
 - serde_json 1.0.157 (dev-dependency advisories); UNSAFE.md line numbers
 - no unwrap on the pulse decode path; smulwb_x8 safety contract; UNSAFE.md
 - *(mdct)* single-input rotations at the edges of the coded span
