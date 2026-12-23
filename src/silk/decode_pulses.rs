@@ -2,7 +2,9 @@ use crate::range_coder::RangeCoder;
 use crate::silk::define::*;
 use crate::silk::tables::*;
 
-#[inline]
+// Fifteen calls per shell block, 269 k per SILK decode instrument: LLVM
+// declined the plain `#[inline]`, and entry and exit were a third of its cost.
+#[inline(always)]
 fn decode_split(ps_range_dec: &mut RangeCoder, p: i32, shell_table: &[u8]) -> (i16, i16) {
     if p > 0 {
         let idx = SILK_SHELL_CODE_TABLE_OFFSETS[p as usize] as usize;
