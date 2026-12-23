@@ -1539,7 +1539,6 @@ pub struct CeltEncoder {
     /// (celt_encoder.c celt_preemphasis + compute_mdcts). 1 = 48 kHz input.
     pub upsample: usize,
     syn_mem: Vec<f32>,
-    enc_decode_mem: Vec<f32>,
     old_band_e: Vec<f32>,
     preemph_mem: Vec<f32>,
     tonal_average: i32,
@@ -1581,8 +1580,6 @@ pub struct CeltEncoder {
     w_ebits: Vec<i32>,
     w_fine_priority: Vec<i32>,
     w_collapse_masks: Vec<u32>,
-    w_band_amp_synth: Vec<f32>,
-    w_freq_synth: Vec<f32>,
     consec_transient: i32,
 
     w_prefilter_pre: Vec<f32>,
@@ -1985,7 +1982,6 @@ impl CeltEncoder {
             complexity: 9,
             upsample: 1,
             syn_mem: vec![0.0; syn_mem_size],
-            enc_decode_mem: vec![0.0; syn_mem_size],
             old_band_e: vec![0.0; nb_x_ch],
             preemph_mem: vec![0.0; channels],
             tonal_average: 256,
@@ -2025,8 +2021,6 @@ impl CeltEncoder {
             w_ebits: vec![0; nb_x_ch],
             w_fine_priority: vec![0; nb_x_ch],
             w_collapse_masks: vec![0; nb_x_ch],
-            w_band_amp_synth: vec![0.0; nb_x_ch],
-            w_freq_synth: vec![0.0; frame_x_ch + 4],
 
             w_prefilter_pre: vec![0.0; channels * (COMBFILTER_MAXPERIOD + MAX_FRAME_SIZE)],
             w_prefilter_pitch_buf: vec![0.0; (COMBFILTER_MAXPERIOD + MAX_FRAME_SIZE) >> 1],
@@ -2872,58 +2866,9 @@ impl CeltEncoder {
             channels,
         );
 
-        if resynth {
-            let _prof = crate::prof::scope(crate::prof::Stage::CeltSynth);
-            let band_amp_synth = &mut self.w_band_amp_synth[..nb_ebands * channels];
-            log2amp(mode, nb_ebands, band_amp_synth, &self.old_band_e, channels);
-            self.w_freq_synth[..frame_size * channels].fill(0.0);
-            let freq_synth = &mut self.w_freq_synth[..frame_size * channels];
-            denormalise_bands(
-                mode,
-                x,
-                freq_synth,
-                band_amp_synth,
-                start_band,
-                end_band,
-                channels,
-                (1 << lm) as usize,
-            );
-            let (syn_shift, syn_b) = if is_transient {
-                (mode.max_lm, 1 << lm)
-            } else {
-                (mode.max_lm - lm, 1)
-            };
-            let syn_n = frame_size / syn_b;
-            let decode_buf_size = 2048;
-
-            for c in 0..channels {
-                let co = c * syn_mem_size;
-                self.enc_decode_mem
-                    .copy_within(co + frame_size..co + decode_buf_size + overlap, co);
-            }
-
-            for c in 0..channels {
-                let co = c * syn_mem_size;
-                let out_syn_idx = decode_buf_size - frame_size;
-                for bi in 0..syn_b {
-                    let syn_stride = if is_transient {
-                        mode.short_mdct_size
-                    } else {
-                        syn_n
-                    };
-                    mode.mdct.backward_with(
-                        &mut self.w_mdct,
-                        &freq_synth[c * frame_size + bi..],
-                        &mut self.enc_decode_mem[co + out_syn_idx + bi * syn_stride..],
-                        mode.window,
-                        overlap,
-                        syn_shift,
-                        syn_b,
-                    );
-                }
-            }
-        }
-
+        // No frame-level resynthesis: libopus runs it only under the RESYNTH
+        // debug define, and nothing here reads what it would write. The
+        // band-level resynthesis theta RDO needs is inside quant_all_bands.
         self.last_band_log_e.copy_from_slice(&self.old_band_e);
 
         if !is_transient {
