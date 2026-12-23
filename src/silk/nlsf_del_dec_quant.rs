@@ -66,7 +66,19 @@ pub fn silk_nlsf_del_dec_quant(
     rd_q25[0] = 0;
     prev_out_q10[0] = 0;
 
-    for i in (0..order as usize).rev() {
+    // Cut every per-coefficient input to `order` once (a short one still
+    // panics, here instead of mid-loop) and bound `order` by the `ind` rows:
+    // every `[i]` below is then provably in range.
+    let order_u = order as usize;
+    assert!(order_u <= MAX_LPC_ORDER, "NLSF order {order_u}");
+    let (x_q10, w_q5, pred_coef_q8, ec_ix) = (
+        &x_q10[..order_u],
+        &w_q5[..order_u],
+        &pred_coef_q8[..order_u],
+        &ec_ix[..order_u],
+    );
+
+    for i in (0..order_u).rev() {
         // Every rate read below is at `ind_tmp + MAX_AMPLITUDE` (+ 1) inside
         // the 8 entries from `ec_ix[i]`: one range check per coefficient, and
         // the `& 7` (which cannot change an in-range index) shows the compiler
