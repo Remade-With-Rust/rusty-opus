@@ -556,11 +556,10 @@ unsafe fn mdct_post_rotation_avx(
     n2: usize,
     stride: usize,
 ) {
-    for i in 0..n4 {
-        let fp = &f2[i];
-        let t0 = trig[i];
-        let t1 = trig[n4 + i];
-
+    // The three inputs walked zipped after one range check each; the two
+    // strided output writes keep their checks.
+    let (t0s, t1s) = trig[..2 * n4].split_at(n4);
+    for (i, ((fp, &t0), &t1)) in f2[..n4].iter().zip(t0s).zip(t1s).enumerate() {
         let yr = fp.i * t1 - fp.r * t0;
         let yi = fp.r * t1 + fp.i * t0;
 
