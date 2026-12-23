@@ -3680,18 +3680,16 @@ impl CeltDecoder {
             }
 
             const SIG_SAT: f32 = 536870911.0;
-            for i in 0..frame_size {
-                let v = &mut self.decode_mem[channel_mem_offset + out_syn_idx + i];
-                *v = v.clamp(-SIG_SAT, SIG_SAT);
-            }
-
-            // (No clear: the copy below overwrites every cell.)
+            // Saturate the synthesis in place and copy it out in the same pass
+            // (was a clamp pass over decode_mem, then a copy re-reading it).
+            // pcm_frame needs no clear: every cell is written here.
             let pcm_frame = &mut self.w_pcm_frame[..frame_size];
-
-            pcm_frame.copy_from_slice(
-                &self.decode_mem[channel_mem_offset + out_syn_idx
-                    ..channel_mem_offset + out_syn_idx + frame_size],
-            );
+            let syn = &mut self.decode_mem
+                [channel_mem_offset + out_syn_idx..channel_mem_offset + out_syn_idx + frame_size];
+            for (v, p) in syn.iter_mut().zip(pcm_frame.iter_mut()) {
+                *v = v.clamp(-SIG_SAT, SIG_SAT);
+                *p = *v;
+            }
             if pf_on || self.prefilter_gain > 0.0 || self.prefilter_gain_old > 0.0 {
                 // Set up w_post = [history | pcm_frame]. We apply combfilter in-place on
                 // w_post[COMBFILTER_MAXPERIOD..] so that later samples can reference
