@@ -3579,6 +3579,8 @@ impl CeltDecoder {
         // whole buffer. Taken only when that span provably lies inside every
         // channel (then denormalise_bands cannot bail early and leaves no cell
         // unwritten); anything else keeps the full clear.
+        // The span outside which `freq` is zero, for the inverse MDCT.
+        let mut coded_span = (0, frame_size);
         let lo = (mode.e_bands[start_band] as usize) << lm;
         let hi = (mode.e_bands[end_band] as usize) << lm;
         if !silence
@@ -3591,6 +3593,7 @@ impl CeltDecoder {
                 ch[..lo].fill(0.0);
                 ch[hi..].fill(0.0);
             }
+            coded_span = (lo, hi);
         } else {
             freq.fill(0.0);
         }
@@ -3682,6 +3685,8 @@ impl CeltDecoder {
                     overlap,
                     shift,
                     b,
+                    // Per-block coefficient span: the blocks are interleaved.
+                    (coded_span.0 / b, coded_span.1.div_ceil(b)),
                 );
             }
 
@@ -4023,6 +4028,7 @@ impl CeltDecoder {
                 overlap,
                 shift,
                 1,
+                (0, usize::MAX),
             );
         }
 

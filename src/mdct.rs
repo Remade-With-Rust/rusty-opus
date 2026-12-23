@@ -313,10 +313,14 @@ impl MdctLookup {
             overlap,
             shift,
             stride,
+            (0, usize::MAX),
         );
     }
 
     /// [`backward`](Self::backward) over caller-owned scratch (the codec hot path).
+    ///
+    /// `coded` is a span of coefficient indices outside which the caller knows
+    /// the input to be zero (`(0, usize::MAX)` for no such knowledge).
     #[inline]
     pub(crate) fn backward_with(
         &self,
@@ -327,6 +331,7 @@ impl MdctLookup {
         overlap: usize,
         shift: usize,
         stride: usize,
+        coded: (usize, usize),
     ) {
         let _prof = crate::prof::scope(crate::prof::Stage::CeltMdct);
         // A malformed frame can carry an out-of-range `shift` or a `stride`/size
@@ -356,7 +361,16 @@ impl MdctLookup {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
             if crate::isa::avx() {
-                mdct_backward_pre_rotation_avx(input, f2, trig, &st.bitrev[..n4], n4, n2, stride);
+                mdct_backward_pre_rotation_avx(
+                    input,
+                    f2,
+                    trig,
+                    &st.bitrev[..n4],
+                    n4,
+                    n2,
+                    stride,
+                    coded,
+                );
             } else {
                 for i in 0..n4 {
                     let rev = st.bitrev[i] as usize;
@@ -584,11 +598,28 @@ unsafe fn mdct_backward_pre_rotation_avx(
     n4: usize,
     n2: usize,
     stride: usize,
+    coded: (usize, usize),
 ) {
+    // Element i combines coefficients 2i and n2 - 1 - 2i. Where both lie
+    // outside the coded span the result is zero: true for a third of the
+    // elements of a hybrid frame, whose CELT layer starts at band 17. (The
+    // skipped products could only have chosen the sign of that zero, which the
+    // de-emphasis bias removes.)
+    let (lo, hi) = (coded.0.min(n2), coded.1.min(n2));
+    let first = (lo.div_ceil(2)).min((n2 - hi).div_ceil(2)).min(n4);
+    let last = (hi.div_ceil(2)).max((n2 - lo).div_ceil(2)).clamp(first, n4);
+    let zero = KissCpx::new(0.0, 0.0);
+    for &rev in bitrev[..first].iter().chain(&bitrev[last..n4]) {
+        f2[rev as usize] = zero;
+    }
     // The table inputs walked zipped after one range check each; the two
     // strided input reads and the scatter keep their checks.
     let (t0s, t1s) = trig[..2 * n4].split_at(n4);
-    for (i, ((&rev, &t0), &t1)) in bitrev[..n4].iter().zip(t0s).zip(t1s).enumerate() {
+    let tables = bitrev[first..last]
+        .iter()
+        .zip(&t0s[first..last])
+        .zip(&t1s[first..last]);
+    for (i, ((&rev, &t0), &t1)) in (first..last).zip(tables) {
         let x1 = input[2 * i * stride];
         let x2 = input[stride * (n2 - 1 - 2 * i)];
 
