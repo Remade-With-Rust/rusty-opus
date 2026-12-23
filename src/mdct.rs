@@ -351,6 +351,10 @@ impl MdctLookup {
 
         let (trig, _) = self.get_trig(shift);
 
+        // Only the AVX pre-rotation uses the known-zero span.
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let _ = coded;
+
         // Caller-owned scratch (see `MdctScratch`); n4 <= MAX_N4 is checked above.
         let f2 = &mut scratch.f2[..n4];
 
@@ -638,6 +642,7 @@ unsafe fn mdct_backward_pre_rotation_avx(
 /// Inverse-MDCT pre-rotation of elements `range`. `X1` / `X2`: whether
 /// coefficients `2i` / `n2 - 1 - 2i` can be nonzero there; a product with a
 /// known zero is dropped (which can only change the sign of a zero result).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn pre_rotate<const X1: bool, const X2: bool>(
