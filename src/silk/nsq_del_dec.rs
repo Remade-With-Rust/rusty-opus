@@ -226,7 +226,8 @@ unsafe fn silk_lpc_prediction_avx2(
 ) -> i32 {
     // SILK predicts with order 16 (wideband) or 10 (narrow/medium band): give
     // both a body where the order is a constant, so the tap loop and the tail
-    // unroll. SAFETY (all arms): this fn's contract, forwarded.
+    // unroll.
+    // SAFETY: every arm forwards this fn's own contract.
     unsafe {
         match predict_lpc_order {
             16 => silk_lpc_prediction_avx2_n::<16>(ps_lpc_q14, idx, a_q12, predict_lpc_order),
@@ -496,7 +497,7 @@ unsafe fn nsq_shape_filter_soa_avx2(
     // The shaping order is fixed per encoder setting, so give the common ones
     // a body where it is a constant: the tap loop unrolls and its test and
     // counter go (13 M of a 1.5 G SILK encode were the loop test alone).
-    // SAFETY (all arms): this fn's contract, forwarded.
+    // SAFETY: every arm forwards this fn's own contract.
     unsafe {
         match order {
             24 => nsq_shape_filter_soa_avx2_n::<24>(sar, diff, warp, cb, order, base, n_ar),

@@ -266,7 +266,6 @@ fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32]) -> f32 {
 /// ±1 range — C's downmix_float×CELT_SIG_SCALE then ÷32768 nets to this) into
 /// `y` at 24 kHz. Returns the >12 kHz HP energy (48 kHz input only).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn downmix_and_resample(
     x: &[f32],
     y: &mut [f32],
