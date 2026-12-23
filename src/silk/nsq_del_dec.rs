@@ -253,7 +253,11 @@ unsafe fn silk_lpc_prediction_avx2_n<const ORDER: usize>(
 ) -> i32 {
     use core::arch::x86_64::*;
 
-    let order = if ORDER != 0 { ORDER } else { predict_lpc_order as usize };
+    let order = if ORDER != 0 {
+        ORDER
+    } else {
+        predict_lpc_order as usize
+    };
     let lpc = ps_lpc_q14.as_ptr();
     // Each per-tap product `(lpc*a)>>16` fits in i32 (|lpc|<2^31, |a|<2^15 →
     // |product|<2^46, >>16 <2^31), so accumulating the products as i64 lanes and

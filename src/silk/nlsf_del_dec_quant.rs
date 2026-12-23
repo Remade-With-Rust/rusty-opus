@@ -67,7 +67,14 @@ pub fn silk_nlsf_del_dec_quant(
     prev_out_q10[0] = 0;
 
     for i in (0..order as usize).rev() {
-        let rates_q5_ptr = &ec_rates_q5[ec_ix[i] as usize..];
+        // Every rate read below is at `ind_tmp + MAX_AMPLITUDE` (+ 1) inside
+        // the 8 entries from `ec_ix[i]`: one range check per coefficient, and
+        // the `& 7` (which cannot change an in-range index) shows the compiler
+        // each read is in range.
+        const RATES: usize = 2 * NLSF_QUANT_MAX_AMPLITUDE as usize;
+        let rates_q5_ptr: &[u8; RATES] = ec_rates_q5[ec_ix[i] as usize..][..RATES]
+            .try_into()
+            .unwrap();
         in_q10 = x_q10[i] as i32;
 
         for j in 0..n_states {
@@ -91,7 +98,8 @@ pub fn silk_nlsf_del_dec_quant(
 
             if ind_tmp + 1 >= NLSF_QUANT_MAX_AMPLITUDE {
                 if ind_tmp + 1 == NLSF_QUANT_MAX_AMPLITUDE {
-                    rate0_q5 = rates_q5_ptr[(ind_tmp + NLSF_QUANT_MAX_AMPLITUDE) as usize] as i32;
+                    rate0_q5 =
+                        rates_q5_ptr[(ind_tmp + NLSF_QUANT_MAX_AMPLITUDE) as usize & 7] as i32;
                     rate1_q5 = 280;
                 } else {
                     rate0_q5 = silk_smlabb(280 - 43 * NLSF_QUANT_MAX_AMPLITUDE, 43, ind_tmp);
@@ -101,14 +109,15 @@ pub fn silk_nlsf_del_dec_quant(
                 if ind_tmp == -NLSF_QUANT_MAX_AMPLITUDE {
                     rate0_q5 = 280;
                     rate1_q5 =
-                        rates_q5_ptr[(ind_tmp + 1 + NLSF_QUANT_MAX_AMPLITUDE) as usize] as i32;
+                        rates_q5_ptr[(ind_tmp + 1 + NLSF_QUANT_MAX_AMPLITUDE) as usize & 7] as i32;
                 } else {
                     rate0_q5 = silk_smlabb(280 - 43 * NLSF_QUANT_MAX_AMPLITUDE, -43, ind_tmp);
                     rate1_q5 = rate0_q5 - 43;
                 }
             } else {
-                rate0_q5 = rates_q5_ptr[(ind_tmp + NLSF_QUANT_MAX_AMPLITUDE) as usize] as i32;
-                rate1_q5 = rates_q5_ptr[(ind_tmp + 1 + NLSF_QUANT_MAX_AMPLITUDE) as usize] as i32;
+                rate0_q5 = rates_q5_ptr[(ind_tmp + NLSF_QUANT_MAX_AMPLITUDE) as usize & 7] as i32;
+                rate1_q5 =
+                    rates_q5_ptr[(ind_tmp + 1 + NLSF_QUANT_MAX_AMPLITUDE) as usize & 7] as i32;
             }
 
             rd_tmp_q25 = rd_q25[j];
