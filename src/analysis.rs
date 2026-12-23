@@ -266,10 +266,13 @@ fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32]) -> f32 {
 /// ±1 range — C's downmix_float×CELT_SIG_SCALE then ÷32768 nets to this) into
 /// `y` at 24 kHz. Returns the >12 kHz HP energy (48 kHz input only).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn downmix_and_resample(
     x: &[f32],
     y: &mut [f32],
     s: &mut [f32; 3],
+    tmp_buf: &mut [f32; 960],
+    tmp3x_buf: &mut [f32; 960],
     subframe: usize,
     offset: usize,
     channels: usize,
@@ -286,8 +289,8 @@ fn downmix_and_resample(
     // downmix all channels (c1=0, c2=-2), scale 1/C.
     let scale = 1.0f32 / channels as f32;
     // run_analysis feeds at most fs/50 samples: <= 960 here at every rate (and
-    // 3 x 320 for the 16 kHz zero-order hold). Stack scratch, not a per-call Vec.
-    let mut tmp_buf = [0.0f32; 960];
+    // 3 x 320 for the 16 kHz zero-order hold). Caller-owned scratch: each
+    // branch below writes all of `tmp` before anything reads it.
     let tmp = &mut tmp_buf[..subframe];
     // Mono and stereo walk the interleaved input as slices (one range check,
     // vectorisable); the sum keeps its `0.0 + a (+ b)` order. Other channel
@@ -328,7 +331,6 @@ fn downmix_and_resample(
         }
         16000 => {
             // "Don't do this at home": zero-order-hold 3x then down2.
-            let mut tmp3x_buf = [0.0f32; 960];
             let tmp3x = &mut tmp3x_buf[..3 * subframe];
             for j in 0..subframe {
                 tmp3x[3 * j] = tmp[j];
@@ -373,6 +375,10 @@ pub struct TonalityAnalysisState {
     initialized: bool,
     rnn_state: [f32; MAX_NEURONS],
     downmix_state: [f32; 3],
+    /// Scratch for `downmix_and_resample`: every cell it reads it has written
+    /// in the same call, so it lives here instead of being zeroed per call.
+    downmix_tmp: [f32; 960],
+    downmix_tmp3x: [f32; 960],
     info: [AnalysisInfo; DETECT_SIZE],
 }
 
@@ -408,6 +414,8 @@ impl TonalityAnalysisState {
             initialized: false,
             rnn_state: [0.0; MAX_NEURONS],
             downmix_state: [0.0; 3],
+            downmix_tmp: [0.0; 960],
+            downmix_tmp3x: [0.0; 960],
             info: [AnalysisInfo::default(); DETECT_SIZE],
         }
     }
@@ -613,6 +621,8 @@ fn tonality_analysis(
             x,
             &mut tonal.inmem[mf..mf + fill],
             &mut tonal.downmix_state,
+            &mut tonal.downmix_tmp,
+            &mut tonal.downmix_tmp3x,
             fill,
             offset,
             channels,
@@ -657,6 +667,8 @@ fn tonality_analysis(
             x,
             &mut tonal.inmem[240..240 + remaining],
             &mut tonal.downmix_state,
+            &mut tonal.downmix_tmp,
+            &mut tonal.downmix_tmp3x,
             remaining,
             offset + ANALYSIS_BUF_SIZE - mf,
             channels,
