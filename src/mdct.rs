@@ -585,17 +585,17 @@ unsafe fn mdct_backward_pre_rotation_avx(
     n2: usize,
     stride: usize,
 ) {
-    for i in 0..n4 {
-        let rev = bitrev[i] as usize;
+    // The table inputs walked zipped after one range check each; the two
+    // strided input reads and the scatter keep their checks.
+    let (t0s, t1s) = trig[..2 * n4].split_at(n4);
+    for (i, ((&rev, &t0), &t1)) in bitrev[..n4].iter().zip(t0s).zip(t1s).enumerate() {
         let x1 = input[2 * i * stride];
         let x2 = input[stride * (n2 - 1 - 2 * i)];
-        let t0 = trig[i];
-        let t1 = trig[n4 + i];
 
         let yr = x2 * t0 + x1 * t1;
         let yi = x1 * t0 - x2 * t1;
 
-        f2[rev] = KissCpx::new(yi, yr);
+        f2[rev as usize] = KissCpx::new(yi, yr);
     }
 }
 
