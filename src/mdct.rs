@@ -616,6 +616,11 @@ unsafe fn mdct_backward_post_rotation_avx(
     n2: usize,
     overlap2: usize,
 ) {
+    // One range check per buffer: `i` and `j = n4 - 1 - i` are below `n4`,
+    // so every read is then provably in range, and the writes index the
+    // output window directly.
+    let (f2, trig) = (&f2[..n4], &trig[..2 * n4]);
+    let output = &mut output[overlap2..overlap2 + n2];
     for i in 0..((n4 + 1) >> 1) {
         let im0 = f2[i].r;
         let re0 = f2[i].i;
@@ -634,10 +639,10 @@ unsafe fn mdct_backward_post_rotation_avx(
         let yr1 = re1 * t0_1 + im1 * t1_1;
         let yi1 = re1 * t1_1 - im1 * t0_1;
 
-        output[overlap2 + 2 * i] = yr0;
-        output[overlap2 + n2 - 1 - 2 * i] = yi0;
-        output[overlap2 + n2 - 2 - 2 * i] = yr1;
-        output[overlap2 + 2 * i + 1] = yi1;
+        output[2 * i] = yr0;
+        output[n2 - 1 - 2 * i] = yi0;
+        output[n2 - 2 - 2 * i] = yr1;
+        output[2 * i + 1] = yi1;
     }
 }
 
