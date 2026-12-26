@@ -2,7 +2,9 @@ use crate::range_coder::RangeCoder;
 use crate::silk::define::*;
 use crate::silk::tables::*;
 
-#[inline]
+// Fifteen calls per shell block, 269 k per SILK decode instrument: LLVM
+// declined the plain `#[inline]`, and entry and exit were a third of its cost.
+#[inline(always)]
 fn decode_split(ps_range_dec: &mut RangeCoder, p: i32, shell_table: &[u8]) -> (i16, i16) {
     if p > 0 {
         let idx = SILK_SHELL_CODE_TABLE_OFFSETS[p as usize] as usize;
@@ -14,7 +16,11 @@ fn decode_split(ps_range_dec: &mut RangeCoder, p: i32, shell_table: &[u8]) -> (i
     }
 }
 
-fn silk_shell_decoder(pulses0: &mut [i16], ps_range_dec: &mut RangeCoder, pulses4: i32) {
+fn silk_shell_decoder(
+    pulses0: &mut [i16; SHELL_CODEC_FRAME_LENGTH],
+    ps_range_dec: &mut RangeCoder,
+    pulses4: i32,
+) {
     let mut pulses3: [i16; 2] = [0; 2];
     let mut pulses2: [i16; 4] = [0; 4];
     let mut pulses1: [i16; 8] = [0; 8];
@@ -99,15 +105,10 @@ fn silk_decode_signs(
             let idx = (p & 0x1F).min(6) as usize;
             let icdf_0 = SILK_SIGN_ICDF[i_base as usize + idx];
 
-            let icdf = [icdf_0, 0u8];
-
             let start = i * SHELL_CODEC_FRAME_LENGTH;
-            for j in 0..SHELL_CODEC_FRAME_LENGTH {
-                if pulses[start + j] > 0 {
-                    let sign = ps_range_dec.decode_icdf(&icdf, 8);
-                    if sign == 0 {
-                        pulses[start + j] = -pulses[start + j];
-                    }
+            for p in &mut pulses[start..start + SHELL_CODEC_FRAME_LENGTH] {
+                if *p > 0 && !ps_range_dec.decode_icdf_pair(icdf_0, 8) {
+                    *p = -*p;
                 }
             }
         }
@@ -152,12 +153,15 @@ pub fn silk_decode_pulses(
 
     for i in 0..iter {
         let start = i * SHELL_CODEC_FRAME_LENGTH;
+        // `pulses` is the decoder's own frame buffer, a whole number of
+        // blocks long, so this never stops early.
+        let Some(block) = pulses[start..].first_chunk_mut::<SHELL_CODEC_FRAME_LENGTH>() else {
+            break;
+        };
         if sum_pulses[i] > 0 {
-            silk_shell_decoder(&mut pulses[start..], ps_range_dec, sum_pulses[i]);
+            silk_shell_decoder(block, ps_range_dec, sum_pulses[i]);
         } else {
-            for j in 0..SHELL_CODEC_FRAME_LENGTH {
-                pulses[start + j] = 0;
-            }
+            block.fill(0);
         }
     }
 

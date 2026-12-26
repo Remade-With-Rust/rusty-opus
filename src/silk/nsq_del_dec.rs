@@ -224,9 +224,41 @@ unsafe fn silk_lpc_prediction_avx2(
     a_q12: &[i16],
     predict_lpc_order: i32,
 ) -> i32 {
+    // SILK predicts with order 16 (wideband) or 10 (narrow/medium band): give
+    // both a body where the order is a constant, so the tap loop and the tail
+    // unroll.
+    // SAFETY: every arm forwards this fn's own contract.
+    unsafe {
+        match predict_lpc_order {
+            16 => silk_lpc_prediction_avx2_n::<16>(ps_lpc_q14, idx, a_q12, predict_lpc_order),
+            10 => silk_lpc_prediction_avx2_n::<10>(ps_lpc_q14, idx, a_q12, predict_lpc_order),
+            _ => silk_lpc_prediction_avx2_n::<0>(ps_lpc_q14, idx, a_q12, predict_lpc_order),
+        }
+    }
+}
+
+/// [`silk_lpc_prediction_avx2`]'s body; `ORDER` is the order as a constant, or
+/// 0 for the runtime `predict_lpc_order`.
+///
+/// # Safety
+///
+/// As [`silk_lpc_prediction_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn silk_lpc_prediction_avx2_n<const ORDER: usize>(
+    ps_lpc_q14: &[i32],
+    idx: usize,
+    a_q12: &[i16],
+    predict_lpc_order: i32,
+) -> i32 {
     use core::arch::x86_64::*;
 
-    let order = predict_lpc_order as usize;
+    let order = if ORDER != 0 {
+        ORDER
+    } else {
+        predict_lpc_order as usize
+    };
     let lpc = ps_lpc_q14.as_ptr();
     // Each per-tap product `(lpc*a)>>16` fits in i32 (|lpc|<2^31, |a|<2^15 →
     // |product|<2^46, >>16 <2^31), so accumulating the products as i64 lanes and
@@ -297,7 +329,7 @@ fn silk_lpc_prediction_scalar(
     out
 }
 
-fn silk_noise_shape_quantizer_short_prediction(
+pub(crate) fn silk_noise_shape_quantizer_short_prediction(
     ps_lpc_q14: &[i32],
     idx: usize,
     a_q12: &[i16],
@@ -462,7 +494,45 @@ unsafe fn nsq_shape_filter_soa_avx2(
     base: i32,
     n_ar: &mut [i32; 4],
 ) {
+    // The shaping order is fixed per encoder setting, so give the common ones
+    // a body where it is a constant: the tap loop unrolls and its test and
+    // counter go (13 M of a 1.5 G SILK encode were the loop test alone).
+    // SAFETY: every arm forwards this fn's own contract.
+    unsafe {
+        match order {
+            24 => nsq_shape_filter_soa_avx2_n::<24>(sar, diff, warp, cb, order, base, n_ar),
+            20 => nsq_shape_filter_soa_avx2_n::<20>(sar, diff, warp, cb, order, base, n_ar),
+            16 => nsq_shape_filter_soa_avx2_n::<16>(sar, diff, warp, cb, order, base, n_ar),
+            12 => nsq_shape_filter_soa_avx2_n::<12>(sar, diff, warp, cb, order, base, n_ar),
+            8 => nsq_shape_filter_soa_avx2_n::<8>(sar, diff, warp, cb, order, base, n_ar),
+            _ => nsq_shape_filter_soa_avx2_n::<0>(sar, diff, warp, cb, order, base, n_ar),
+        }
+    }
+}
+
+/// [`nsq_shape_filter_soa_avx2`]'s body; `ORDER` is the order as a constant,
+/// or 0 for "use the runtime `order`".
+///
+/// # Safety
+///
+/// As [`nsq_shape_filter_soa_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn nsq_shape_filter_soa_avx2_n<const ORDER: usize>(
+    sar: &mut [[i64; 4]],
+    diff: &[i32; 4],
+    warp: i32,
+    cb: &[[i64; 4]; MAX_SHAPE_LPC_ORDER],
+    order: usize,
+    base: i32,
+    n_ar: &mut [i32; 4],
+) {
     use core::arch::x86_64::*;
+    let order = if ORDER != 0 { ORDER } else { order };
+    // One range check (a bad order still panics here), after which every
+    // `sar[j]` below is provably in range.
+    let sar = &mut sar[..order];
     let wb = _mm256_set1_epi64x(warp as i64);
     // `>> 16` of each 64-bit product. A LOGICAL shift is enough: it differs from
     // the arithmetic one only in result bits 48..63, and every consumer of these
@@ -603,7 +673,8 @@ mod lpc_pred_avx2_tests {
             s ^= s << 17;
             s
         };
-        for order in [16usize, 24] {
+        // Every order the AVX2 dispatch specialises, and 10 for its fallback.
+        for order in [8usize, 10, 12, 16, 20, 24] {
             for _ in 0..crate::isa::oracle::iters(20_000) {
                 let sh = 6 + (rng() % 20) as u32;
                 let mut sar_a = vec![[0 as SarLane; 4]; order];

@@ -38,9 +38,73 @@ pub fn floor(x: f32) -> f32 {
     if r > x { r - 1.0 } else { r }
 }
 
+/// `x.iter().fold(0.0, |m, &v| m.max(v.abs()))`, exactly, in eight lanes.
+///
+/// Every lane starts at 0.0 and only ever takes a non-NaN value, so
+/// `if a > l { a } else { l }` drops a NaN `a` exactly as `f32::max` does, and
+/// it is the select x86's `maxps` performs (no NaN fix-up). The maximum does
+/// not round, so any grouping of the values gives the same number: lanes plus
+/// the final reduction equal the sequential fold bit for bit.
+#[inline]
+pub fn max_abs(x: &[f32]) -> f32 {
+    #[inline(always)]
+    fn sel(m: f32, a: f32) -> f32 {
+        if a > m { a } else { m }
+    }
+    let mut lanes = [0.0f32; 8];
+    let chunks = x.chunks_exact(8);
+    let tail = chunks.remainder();
+    for c in chunks {
+        for (l, &v) in lanes.iter_mut().zip(c) {
+            *l = sel(*l, v.abs());
+        }
+    }
+    let mut m = tail.iter().fold(0.0f32, |m, &v| sel(m, v.abs()));
+    for l in lanes {
+        m = sel(m, l);
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `max_abs` equals the sequential fold, bit for bit, at every length
+    /// 0..=64, with NaN, infinities, signed zeros and subnormals mixed in.
+    #[test]
+    fn max_abs_matches_fold() {
+        let special = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1e-45,
+            -1e-45,
+            f32::MAX,
+            -f32::MAX,
+            0.5,
+            -0.75,
+        ];
+        let mut st = 0x9e37_79b9u32;
+        for len in 0..=64usize {
+            for round in 0..64 {
+                let x: Vec<f32> = (0..len)
+                    .map(|_| {
+                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        if round % 4 == 0 && st % 5 == 0 {
+                            special[(st >> 8) as usize % special.len()]
+                        } else {
+                            f32::from_bits(st)
+                        }
+                    })
+                    .collect();
+                let want = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                assert_eq!(max_abs(&x).to_bits(), want.to_bits(), "len {len}");
+            }
+        }
+    }
 
     fn check(x: f32) {
         if x.is_nan() {

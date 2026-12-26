@@ -235,11 +235,18 @@ enum ResamplerMode {
     DownFir,
 }
 
+/// `SilkResampler`'s 2x-upsampled batch: 10 ms at 48 kHz plus the FIR history.
+const FIR_BUF_LEN: usize = 2 * 480 + RESAMPLER_ORDER_FIR_12;
+
 #[derive(Clone)]
 pub struct SilkResampler {
     s_iir: [i32; 6],
 
     s_fir: [i16; RESAMPLER_ORDER_FIR_12],
+
+    /// Batch scratch: the history copy and the upsampler write every cell a
+    /// batch reads, so it is kept here instead of being zeroed per batch.
+    fir_buf: [i16; FIR_BUF_LEN],
 
     delay_buf: [i16; 48],
 
@@ -264,6 +271,7 @@ impl Default for SilkResampler {
         Self {
             s_iir: [0; 6],
             s_fir: [0; RESAMPLER_ORDER_FIR_12],
+            fir_buf: [0; FIR_BUF_LEN],
             delay_buf: [0; 48],
             input_delay: 0,
             fs_in_khz: 0,
@@ -397,9 +405,6 @@ impl SilkResampler {
         rest: &[i16],
         rest_len: i32,
     ) {
-        const MAX_BATCH_IN: usize = 480;
-        const MAX_BUF: usize = 2 * MAX_BATCH_IN + RESAMPLER_ORDER_FIR_12;
-
         let mut out_idx = 0usize;
 
         // One dispatch read per call (was one per output sample).
@@ -411,8 +416,7 @@ impl SilkResampler {
             let n_samples_in = remaining.min(self.batch_size) as usize;
 
             let buf_len = 2 * n_samples_in + RESAMPLER_ORDER_FIR_12;
-            let mut buf_arr = [0i16; MAX_BUF];
-            let buf = &mut buf_arr[..buf_len];
+            let buf = &mut self.fir_buf[..buf_len];
 
             buf[..RESAMPLER_ORDER_FIR_12].copy_from_slice(&self.s_fir);
 
@@ -456,8 +460,7 @@ impl SilkResampler {
             let n_samples_in = remaining.min(self.batch_size) as usize;
 
             let buf_len = 2 * n_samples_in + RESAMPLER_ORDER_FIR_12;
-            let mut buf_arr = [0i16; MAX_BUF];
-            let buf = &mut buf_arr[..buf_len];
+            let buf = &mut self.fir_buf[..buf_len];
 
             buf[..RESAMPLER_ORDER_FIR_12].copy_from_slice(&self.s_fir);
 
@@ -541,30 +544,29 @@ pub fn silk_resampler_private_up2_hq(s: &mut [i32], out: &mut [i16], input: &[i1
 }
 
 pub fn silk_resampler_down2(s: &mut [i32], out: &mut [i16], input: &[i16], in_len: i32) {
-    let len2 = in_len >> 1;
-    let mut in32: i32;
-    let mut out32: i32;
-    let mut y: i32;
-    let mut x: i32;
+    let len2 = (in_len >> 1) as usize;
+    // The two all-pass states live in locals for the whole run (they went
+    // through the slice twice per sample), and the input is walked in pairs
+    // zipped with the output: one range check per call, not four per sample.
+    let (mut s0, mut s1) = (s[0], s[1]);
+    for (pair, o) in input[..2 * len2].chunks_exact(2).zip(&mut out[..len2]) {
+        let in0 = (pair[0] as i32) << 10;
+        let y = in0.wrapping_sub(s0);
+        let x = silk_smlawb(y, y, SILK_RESAMPLER_DOWN2_1);
+        let mut out32 = s0.wrapping_add(x);
+        s0 = in0.wrapping_add(x);
 
-    for k in 0..len2 as usize {
-        in32 = (input[2 * k] as i32) << 10;
-
-        y = in32.wrapping_sub(s[0]);
-        x = silk_smlawb(y, y, SILK_RESAMPLER_DOWN2_1);
-        out32 = s[0].wrapping_add(x);
-        s[0] = in32.wrapping_add(x);
-
-        in32 = (input[2 * k + 1] as i32) << 10;
-
-        y = in32.wrapping_sub(s[1]);
-        x = silk_smulwb(y, SILK_RESAMPLER_DOWN2_0);
-        out32 = out32.wrapping_add(s[1]);
+        let in1 = (pair[1] as i32) << 10;
+        let y = in1.wrapping_sub(s1);
+        let x = silk_smulwb(y, SILK_RESAMPLER_DOWN2_0);
+        out32 = out32.wrapping_add(s1);
         out32 = out32.wrapping_add(x);
-        s[1] = in32.wrapping_add(x);
+        s1 = in1.wrapping_add(x);
 
-        out[k] = silk_sat16(silk_rshift_round(out32, 11)) as i16;
+        *o = silk_sat16(silk_rshift_round(out32, 11)) as i16;
     }
+    s[0] = s0;
+    s[1] = s1;
 }
 
 pub fn silk_resampler_private_ar2(
@@ -732,6 +734,117 @@ fn ar2_q14_exact(s: &mut [i32; 2], out_q8: &mut [i32], input: &[i16], a_q14: &[i
 }
 
 #[inline]
+/// The symmetric 36-tap down-FIR (`RESAMPLER_DOWN_ORDER_FIR2`), scalar: the
+/// oracle for [`interpol_fir2_avx2`] and the path on other CPUs.
+fn interpol_fir2_scalar(
+    buf: &[i32],
+    out: &mut [i16],
+    max_index_q16: i32,
+    inc: i32,
+    c: &[i16; 18],
+) -> usize {
+    let mut n_out = 0usize;
+    let mut index_q16 = 0i32;
+    while index_q16 < max_index_q16 {
+        let b = (index_q16 >> 16) as usize;
+        // Fixed-size window and coefficients: one range check per output.
+        let w: &[i32; 36] = buf[b..b + 36].try_into().unwrap();
+        let mut res = 0i32;
+        for j in 0..18 {
+            let sum = w[j].wrapping_add(w[35 - j]);
+            res = silk_smlawb(res, sum, c[j] as i32);
+        }
+        out[n_out] = sat16_round_q6(res);
+        n_out += 1;
+        index_q16 += inc;
+    }
+    n_out
+}
+
+/// `silk_SMULWB` on eight lanes, in 32-bit arithmetic: with `a = hi * 2^16 +
+/// lo` (`lo` in `0..65536`), `floor(a * c / 2^16) = hi * c + floor(lo * c /
+/// 2^16)` exactly, and neither product leaves `i32` for an `i16` `c`.
+///
+/// # Safety
+///
+/// The CPU must support AVX2 (`crate::isa::avx2()`). Register operations only:
+/// no memory is touched.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn smulwb_x8(
+    a: std::arch::x86_64::__m256i,
+    c: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let hi = _mm256_mullo_epi32(_mm256_srai_epi32(a, 16), c);
+    let lo = _mm256_and_si256(a, _mm256_set1_epi32(0xFFFF));
+    _mm256_add_epi32(hi, _mm256_srai_epi32(_mm256_mullo_epi32(lo, c), 16))
+}
+
+/// AVX2 twin of [`interpol_fir2_scalar`], bit-identical: the taps' products
+/// are summed in `i32` with wrapping adds, which give the same result in any
+/// order, so 16 of the 18 symmetric pairs go through two 8-lane vectors and
+/// the last two stay scalar. The whole output loop is inside the
+/// `#[target_feature]` function, so no call is made per output.
+///
+/// # Safety
+///
+/// The CPU must support AVX2 (`crate::isa::avx2()`). All memory is read
+/// through `&[i32; 36]` windows taken with a bounds-checked slice.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn interpol_fir2_avx2(
+    buf: &[i32],
+    out: &mut [i16],
+    max_index_q16: i32,
+    inc: i32,
+    c: &[i16; 18],
+) -> usize {
+    use std::arch::x86_64::*;
+    let cv = |k: usize| {
+        _mm256_setr_epi32(
+            c[k] as i32,
+            c[k + 1] as i32,
+            c[k + 2] as i32,
+            c[k + 3] as i32,
+            c[k + 4] as i32,
+            c[k + 5] as i32,
+            c[k + 6] as i32,
+            c[k + 7] as i32,
+        )
+    };
+    let (c0, c1) = (cv(0), cv(8));
+    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let mut n_out = 0usize;
+    let mut index_q16 = 0i32;
+    while index_q16 < max_index_q16 {
+        let b = (index_q16 >> 16) as usize;
+        let w: &[i32; 36] = buf[b..b + 36].try_into().unwrap();
+        let p = w.as_ptr();
+        // SAFETY: every load is 8 lanes at offset 0, 8, 20 or 28 of a
+        // 36-element array.
+        let (s0, s1) = unsafe {
+            let ld = |o: usize| _mm256_loadu_si256(p.add(o) as *const __m256i);
+            (
+                _mm256_add_epi32(ld(0), _mm256_permutevar8x32_epi32(ld(28), rev)),
+                _mm256_add_epi32(ld(8), _mm256_permutevar8x32_epi32(ld(20), rev)),
+            )
+        };
+        let t = _mm256_add_epi32(smulwb_x8(s0, c0), smulwb_x8(s1, c1));
+        let h = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+        let h = _mm_add_epi32(h, _mm_shuffle_epi32(h, 0b01_00_11_10));
+        let h = _mm_add_epi32(h, _mm_shuffle_epi32(h, 0b00_00_00_01));
+        let mut res = _mm_cvtsi128_si32(h);
+        res = silk_smlawb(res, w[16].wrapping_add(w[19]), c[16] as i32);
+        res = silk_smlawb(res, w[17].wrapping_add(w[18]), c[17] as i32);
+        out[n_out] = sat16_round_q6(res);
+        n_out += 1;
+        index_q16 += inc;
+    }
+    n_out
+}
+
 fn sat16_round_q6(a: i32) -> i16 {
     let r = ((a >> 5) + 1) >> 1;
     r.clamp(-32768, 32767) as i16
@@ -862,21 +975,14 @@ impl SilkDownFirResampler {
             }
         } else {
             // RESAMPLER_DOWN_ORDER_FIR2 (symmetric 36-tap)
-            while index_q16 < max_index_q16 {
-                let b = (index_q16 >> 16) as usize;
-                // Fixed-size window and coefficients, as for the 24-tap case.
-                let w: &[i32; 36] = buf[b..b + 36].try_into().unwrap();
-                let c: &[i16; 18] = fir_coefs[..18].try_into().unwrap();
-                let mut res = 0i32;
-                for j in 0..18 {
-                    let sum = w[j].wrapping_add(w[35 - j]);
-                    res = silk_smlawb(res, sum, c[j] as i32);
-                }
-
-                out[n_out] = sat16_round_q6(res);
-                n_out += 1;
-                index_q16 += inc;
+            let c: &[i16; 18] = fir_coefs[..18].try_into().unwrap();
+            #[cfg(target_arch = "x86_64")]
+            if crate::isa::avx2() {
+                // SAFETY: `avx2()` is the kernel's `#[target_feature]`; the
+                // kernel reads only through bounds-checked fixed-size windows.
+                return n_out + unsafe { interpol_fir2_avx2(buf, out, max_index_q16, inc, c) };
             }
+            n_out += interpol_fir2_scalar(buf, out, max_index_q16, inc, c);
         }
         n_out
     }
@@ -936,6 +1042,41 @@ impl SilkDownFirResampler {
 mod isa_oracle {
     use super::*;
     use crate::isa::oracle::{Rng, both};
+
+    /// The 36-tap down-FIR: whole output runs, every window and coefficient
+    /// drawn over the full `i32` / `i16` ranges (wrapping sums included).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn interpol_fir2_avx2_matches_scalar() {
+        if !crate::isa::avx2() {
+            return;
+        }
+        let mut r = Rng(0x36f1_2d0f_a11e_5eed);
+        for _ in 0..crate::isa::oracle::iters(2000) {
+            let n = 36 + r.below(200);
+            let buf: Vec<i32> = (0..n)
+                .map(|_| match r.below(8) {
+                    0 => i32::MAX,
+                    1 => i32::MIN,
+                    2 => r.u64() as i32 & 0xFFFF,
+                    _ => r.u64() as i32,
+                })
+                .collect();
+            let c: [i16; 18] = core::array::from_fn(|_| match r.below(6) {
+                0 => i16::MIN,
+                1 => i16::MAX,
+                _ => r.u64() as i16,
+            });
+            // A down-sampler steps at least one input sample per output.
+            let inc = (1 << 16) + r.below(5 << 16) as i32;
+            let max = ((n - 36) as i32) << 16;
+            let (mut a, mut b) = (vec![0i16; n * 2 + 2], vec![0i16; n * 2 + 2]);
+            let na = interpol_fir2_scalar(&buf, &mut a, max, inc, &c);
+            // SAFETY: AVX2 checked above.
+            let nb = unsafe { interpol_fir2_avx2(&buf, &mut b, max, inc, &c) };
+            assert_eq!((na, &a), (nb, &b), "n={n} inc={inc}");
+        }
+    }
 
     #[test]
     fn resampler_fir12_8_matches_scalar() {

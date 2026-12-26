@@ -39,8 +39,9 @@ pub fn hp_cutoff(
     let convert = |src: &[f32], dst: &mut [i16]| {
         for (d, &x) in dst.iter_mut().zip(src) {
             // `fmath::floor` is bit-identical to `f32::floor` without the
-            // per-sample libm call.
-            *d = crate::fmath::floor(x * 32768.0 + 0.5).clamp(-32768.0, 32767.0) as i16;
+            // per-sample libm call. No clamp: `as i16` already saturates to
+            // -32768..=32767 (and takes NaN to 0, as the clamp then cast did).
+            *d = crate::fmath::floor(x * 32768.0 + 0.5) as i16;
         }
     };
 
