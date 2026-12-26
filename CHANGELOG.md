@@ -4,13 +4,24 @@
 
 ### Fixed
 
-- recover stereo, long and multi-frame packets with decode_fec
-- mono channel switch
+Two decoder bugs, both reported and fixed by @March-mitsuki (#50, #52, #51). Upgrade if you decode to mono or use
+`decode_fec`.
+
+- **Mono output across mono/stereo switches.** One decoder state now takes every packet, as in libopus. RFC 8251
+  vectors decoded to mono: 6 of 12 failed `opus_compare` in 1.2.2, all 12 now pass (96.2% to 99.8%).
+- **`decode_fec`** now recovers stereo packets, 40 and 60 ms frames and packets with several frames. Before, stereo
+  packets came out worse than plain concealment and long frames were silent after the first 20 ms.
+- **A panic** in `decode` after `decode_fec`, with stereo output at 8 kHz, if the bandwidth changed at the loss.
+
+### Changed
+
+- **Mono output differs slightly from 1.2.2 for streams with only stereo packets too.** SILK returns the mid channel
+  instead of the average of left and right after the resampler, and CELT averages the two spectra before the inverse
+  MDCT. This is what libopus does. Stereo output is byte-identical to 1.2.2 on all 12 vectors.
 
 ### Other
 
-- Merge commit '1867c03' into vet46
-- *(deps)* bump rusty_alloc-api from 2.6.0 to 2.7.1
+- *(deps)* bump rusty_alloc-api from 2.6.0 to 2.7.1 (dev-dependency)
 
 ## [1.2.2](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.1...v1.2.2) - 2026-12-23
 
