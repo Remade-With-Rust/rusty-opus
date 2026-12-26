@@ -1,5 +1,7 @@
 use crate::range_coder::RangeCoder;
-use crate::silk::decode_frame::{FLAG_DECODE_NORMAL, FLAG_PACKET_LOST, silk_decode_frame};
+use crate::silk::decode_frame::{
+    FLAG_DECODE_LBRR, FLAG_DECODE_NORMAL, FLAG_PACKET_LOST, silk_decode_frame,
+};
 use crate::silk::decode_indices::{
     silk_decode_indices, silk_stereo_decode_mid_only, silk_stereo_decode_pred, silk_stereo_ms_to_lr,
 };
@@ -204,11 +206,20 @@ impl SilkDecoder {
         let frame_index = self.channel_state[0].n_frames_decoded as usize;
         let mut decode_only_middle = 0i32;
         let mut ms_pred_q13 = [0i32; 2];
-        if self.n_channels_internal == 2 && lost_flag == FLAG_DECODE_NORMAL {
+        // Whether each channel has redundancy for this frame, when that is wanted.
+        let lbrr = [0, 1].map(|n| {
+            lost_flag == FLAG_DECODE_LBRR && self.channel_state[n].lbrr_flags[frame_index] == 1
+        });
+        if self.n_channels_internal == 2 && (lost_flag == FLAG_DECODE_NORMAL || lbrr[0]) {
             // Predictors + mid-only flag. Bits must be read to keep the range
-            // coder in sync.
+            // coder in sync. LBRR data has the flag if the side has no LBRR.
             ms_pred_q13 = silk_stereo_decode_pred(range_dec);
-            if self.channel_state[1].vad_flags[frame_index] == 0 {
+            let side_coded = if lost_flag == FLAG_DECODE_NORMAL {
+                self.channel_state[1].vad_flags[frame_index] != 0
+            } else {
+                lbrr[1]
+            };
+            if !side_coded {
                 decode_only_middle = i32::from(silk_stereo_decode_mid_only(range_dec));
             }
         } else if self.n_channels_internal == 2 {
@@ -216,11 +227,12 @@ impl SilkDecoder {
             ms_pred_q13 = self.s_stereo_pred_prev_q13;
         }
         // Side present? Coded flag for a normal frame; for a lost one, whether
-        // the previous frame had side (dec_API.c has_side).
+        // the previous frame had side or its LBRR data is there (dec_API.c
+        // has_side).
         let has_side = if lost_flag == FLAG_DECODE_NORMAL {
             decode_only_middle == 0
         } else {
-            self.prev_decode_only_middle == 0
+            self.prev_decode_only_middle == 0 || (self.n_channels_internal == 2 && lbrr[1])
         };
 
         // Reset the side channel's prediction memory for the first frame that
@@ -238,8 +250,18 @@ impl SilkDecoder {
             ch1.first_frame_after_reset = 1;
         }
 
+        // LBRR data is coded conditionally only after LBRR data of the same channel.
+        let lbrr_cond_coding = [0, 1].map(|n| {
+            if frame_index > 0 && self.channel_state[n].lbrr_flags[frame_index - 1] != 0 {
+                CODE_CONDITIONALLY
+            } else {
+                CODE_INDEPENDENTLY
+            }
+        });
         let cond_coding = if frame_index == 0 {
             CODE_INDEPENDENTLY
+        } else if lost_flag == FLAG_DECODE_LBRR {
+            lbrr_cond_coding[0]
         } else {
             CODE_CONDITIONALLY
         };
@@ -263,17 +285,17 @@ impl SilkDecoder {
         // next internal frame of a multi-frame packet (the mid of frames 2/3 then
         // decodes from garbage). Decode it into a scratch buffer and discard.
         // Normal frames decode the side when coded; lost frames conceal it when
-        // the previous frame had one (libopus runs PLC on both channels).
-        if self.n_channels_internal == 2
-            && has_side
-            && (lost_flag == FLAG_DECODE_NORMAL || lost_flag == FLAG_PACKET_LOST)
-        {
+        // the previous frame had one (libopus runs PLC on both channels). With
+        // FLAG_DECODE_LBRR each channel is decoded or concealed on its own.
+        if self.n_channels_internal == 2 && has_side {
             // libopus FrameIndex for the side (n=1) = channel_state[0].nFramesDecoded - 1,
             // evaluated AFTER ch0's own increment, which equals the original
             // frame_index. (Using frame_index-1 wrongly forced INDEP on the 2nd
             // internal frame -> wrong bit count -> desync.)
             let cond1 = if frame_index == 0 {
                 CODE_INDEPENDENTLY
+            } else if lost_flag == FLAG_DECODE_LBRR {
+                lbrr_cond_coding[1]
             } else if self.prev_decode_only_middle == 1 {
                 CODE_INDEPENDENTLY_NO_LTP_SCALING
             } else {
