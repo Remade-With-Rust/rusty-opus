@@ -2964,11 +2964,11 @@ pub struct CeltDecoder {
     pub downsample: usize,
     /// libopus `disable_inv = channels == 1`: a decoder whose output is mono
     /// ignores the intensity-stereo inversion flag so the downmix cannot cancel.
-    /// Set on the stereo aux decoder that feeds a mono output.
     pub disable_inv: bool,
     // Bitstream (coded) channels C; normally == channels (CC). A mono packet in a
-    // stereo decoder sets this to 1 (C=1, CC=2) so the CELT inter-frame state stays
-    // one continuous chain across mono<->stereo switches, matching libopus.
+    // stereo decoder sets this to 1 (C=1, CC=2) and a stereo packet in a mono
+    // decoder to 2 (C=2, CC=1), so the CELT inter-frame state stays one continuous
+    // chain across mono<->stereo switches, matching libopus.
     stream_channels: usize,
     decode_mem: Vec<f32>,
     old_band_e: Vec<f32>,
@@ -3028,12 +3028,13 @@ impl CeltDecoder {
     pub fn new(mode: &'static CeltMode, channels: usize) -> Self {
         let overlap = mode.overlap;
         let nb_ebands = mode.nb_ebands;
-        let nb_x_ch = nb_ebands * channels;
         // libopus keeps 2*nbEBands of energy state even in a mono decoder: the
         // hidden channel-1 copy feeds `oldBandE = max(ch0, ch1)` for mono packets,
         // which matters after concealment (only ch0 decays during PLC).
         let nb_state = 2 * nb_ebands;
-        let dec_frame_x_ch = DECODE_BUFFER_SIZE * channels;
+        // The work buffers hold the CODED channels, which can be two in a mono
+        // decoder as well.
+        let dec_frame_x_ch = DECODE_BUFFER_SIZE * 2;
         Self {
             mode,
             channels,
@@ -3072,74 +3073,24 @@ impl CeltDecoder {
             w_cap: vec![0; nb_ebands],
             w_offsets: vec![0; nb_ebands],
             w_pulses: vec![0; nb_ebands],
-            w_ebits: vec![0; nb_x_ch],
-            w_fine_priority: vec![0; nb_x_ch],
+            w_ebits: vec![0; nb_state],
+            w_fine_priority: vec![0; nb_state],
 
             w_x: vec![0.0; dec_frame_x_ch + STRIDE_ACCESS_PAD],
-            w_collapse_masks: vec![0; nb_x_ch],
+            w_collapse_masks: vec![0; nb_state],
             w_lowband_scratch: [0.0; crate::pvq::MAX_PVQ_N],
             w_freq: vec![0.0; dec_frame_x_ch + 4], // +4: NEON backward pre-rotation reads up to 3 elements past n2
-            w_band_amp: vec![0.0; nb_x_ch],
+            w_band_amp: vec![0.0; nb_state],
             w_pcm_frame: vec![0.0; DECODE_BUFFER_SIZE],
             w_post: vec![0.0; DECODE_BUFFER_SIZE + COMBFILTER_MAXPERIOD],
             w_mdct: Box::default(),
         }
     }
 
-    /// Seed this decoder's inter-frame state from another decoder (typically the
-    /// auxiliary mono decoder), replicating its channel 0 into every channel of
-    /// self. Used at a mono->stereo switch so the primary stereo CeltDecoder's
-    /// overlap/energy/prefilter state is continuous with the preceding mono
-    /// packets (which libopus keeps in one continuous decoder) — without this the
-    /// first stereo frame's MDCT overlap-add starts from silence.
-    pub fn seed_from(&mut self, src: &Self) {
-        let overlap = self.mode.overlap;
-        let nb = self.mode.nb_ebands;
-        let per_dm = DECODE_BUFFER_SIZE + overlap;
-        let src_ch = src.channels.max(1);
-        for c in 0..self.channels {
-            let sc = c.min(src_ch - 1);
-            self.decode_mem[c * per_dm..(c + 1) * per_dm]
-                .copy_from_slice(&src.decode_mem[sc * per_dm..(sc + 1) * per_dm]);
-            self.old_band_e[c * nb..(c + 1) * nb]
-                .copy_from_slice(&src.old_band_e[sc * nb..(sc + 1) * nb]);
-            self.old_band_e2[c * nb..(c + 1) * nb]
-                .copy_from_slice(&src.old_band_e2[sc * nb..(sc + 1) * nb]);
-            self.old_band_e3[c * nb..(c + 1) * nb]
-                .copy_from_slice(&src.old_band_e3[sc * nb..(sc + 1) * nb]);
-            self.preemph_mem[c] = src.preemph_mem[sc];
-            self.background_log_e[c * nb..(c + 1) * nb]
-                .copy_from_slice(&src.background_log_e[sc * nb..(sc + 1) * nb]);
-            self.prefilter_mem[c * COMBFILTER_MAXPERIOD..(c + 1) * COMBFILTER_MAXPERIOD]
-                .copy_from_slice(
-                    &src.prefilter_mem[sc * COMBFILTER_MAXPERIOD..(sc + 1) * COMBFILTER_MAXPERIOD],
-                );
-        }
-        if self.channels == 1 {
-            // Hidden channel-1 energy state (2*nbEBands, as libopus).
-            let sc = 1.min(src_ch - 1);
-            for (dst, srcv) in [
-                (&mut self.old_band_e, &src.old_band_e),
-                (&mut self.old_band_e2, &src.old_band_e2),
-                (&mut self.old_band_e3, &src.old_band_e3),
-                (&mut self.background_log_e, &src.background_log_e),
-            ] {
-                dst[nb..2 * nb].copy_from_slice(&srcv[sc * nb..(sc + 1) * nb]);
-            }
-        }
-        self.prefilter_period = src.prefilter_period;
-        self.prefilter_period_old = src.prefilter_period_old;
-        self.prefilter_gain = src.prefilter_gain;
-        self.prefilter_gain_old = src.prefilter_gain_old;
-        self.prefilter_tapset = src.prefilter_tapset;
-        self.prefilter_tapset_old = src.prefilter_tapset_old;
-        self.rng = src.rng;
-    }
-
-    /// Channels coded in the next packet's bitstream (1 for a mono packet decoded
-    /// by a stereo decoder — keeps 2-channel state continuous across switches).
+    /// Channels coded in the next packet's bitstream, 1 or 2. May differ from the
+    /// decoder's own count: the state stays continuous across switches.
     pub fn set_stream_channels(&mut self, sc: usize) {
-        self.stream_channels = sc.clamp(1, self.channels);
+        self.stream_channels = sc.clamp(1, 2);
     }
 
     /// libopus OPUS_RESET_STATE for the decoder: clear everything from rng onward,
@@ -3243,9 +3194,10 @@ impl CeltDecoder {
         // CC = state/output channels; C (=`channels`) = channels coded in the
         // bitstream. Mono packet in a stereo decoder: C=1, CC=2 — energy/allocation/
         // bands/denormalise all use C; synthesis writes CC output channels reading
-        // the single decoded channel.
+        // the single decoded channel. Stereo packet in a mono decoder: C=2, CC=1 —
+        // the two decoded spectra are averaged before the synthesis.
         let cc = self.channels;
-        let channels = self.stream_channels.clamp(1, cc);
+        let channels = self.stream_channels;
         let nb_ebands = mode.nb_ebands;
         let end_band = end_band.min(nb_ebands).max(start_band);
         let overlap = mode.overlap;
@@ -3615,6 +3567,14 @@ impl CeltDecoder {
             let bound = frame_size / ds;
             for c in 0..channels {
                 freq[c * frame_size + bound..(c + 1) * frame_size].fill(0.0);
+            }
+        }
+        // celt_synthesis, CC==1 && C==2: "Downmixing a stereo stream to mono". Both
+        // channels have the same coded span, so it still holds for the average.
+        if cc == 1 && channels == 2 {
+            let (left, right) = freq.split_at_mut(frame_size);
+            for (l, &r) in left.iter_mut().zip(right.iter()) {
+                *l = 0.5 * *l + 0.5 * r;
             }
         }
         // Always trace freq and band_amp for comparison

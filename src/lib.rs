@@ -2197,16 +2197,6 @@ pub struct OpusDecoder {
     /// transmitted packet, so it detects corruption and desynchronisation.
     pub last_range: u32,
 
-    // Auxiliary decoder for packets whose channel count differs from ours
-    // (a stream may switch between mono and stereo). It decodes at the packet's
-    // native channel count; we then up/downmix to our output count. Persistent
-    // so the "other" channel mode keeps its own inter-frame state.
-    aux: Option<Box<Self>>,
-    // Set when a packet was just decoded by the aux (a mono packet in a stereo
-    // stream); triggers seeding the primary CELT decoder's overlap/energy state
-    // from the aux at the next primary (stereo) CELT/Hybrid packet, so the MDCT
-    // overlap-add is continuous across the mono->stereo switch.
-    prev_used_aux: bool,
     // libopus st->prev_redundancy: the previous frame carried a SILK->CELT
     // redundant frame (redundancy && !celt_to_silk). Suppresses the CELT reset on
     // the following mode change (the redundant frame already primed CELT state).
@@ -2294,8 +2284,6 @@ impl OpusDecoder {
             w_celt_out: vec![0.0f32; 5760 * channels],
             silk_s_mid: [0; 2],
             last_range: 0,
-            aux: None,
-            prev_used_aux: false,
             prev_redundancy: false,
             first_frame_redundancy: false,
             transition_pending: 0,
@@ -2647,87 +2635,13 @@ impl OpusDecoder {
         let bandwidth = bandwidth_from_toc(toc);
         let frame_duration_ms = frame_duration_ms_from_toc(toc);
 
-        // A mono SILK packet inside a stereo stream is decoded through the PRIMARY
-        // decoder (unified path), not a separate aux — the aux's SILK/resampler
-        // state is blind to the interleaved stereo packets, so its state is stale
-        // at every mono<->stereo switch. libopus keeps ONE decoder whose channel-0
-        // resampler and stereo state run continuously across the switches.
-        // A mono packet of ANY mode in a stereo stream decodes through the PRIMARY
-        // (unified path) so inter-frame state stays one continuous chain across
-        // mono<->stereo switches — SILK resampler/stereo state; CELT (and the
-        // redundant/silence transition frames) via stream_channels=1 (C=1/CC=2) —
-        // matching libopus's single decoder.
-        let mono_in_stereo = packet_channels == 1 && self.channels == 2;
-
-        if packet_channels != self.channels && !mono_in_stereo {
-            // The packet's channel count differs from ours (a stream can switch
-            // between mono and stereo). Decode it at its native channel count in
-            // a persistent auxiliary decoder, then render to our output count:
-            // mono->stereo duplicates, stereo->mono averages the two channels.
-            if self
-                .aux
-                .as_ref()
-                .is_none_or(|a| a.channels != packet_channels)
-            {
-                let mut aux = Box::new(Self::new(self.sampling_rate, packet_channels)?);
-                // The C decoder is ONE mono decoder (disable_inv), not a stereo
-                // one averaged afterwards: ignore inversion when we downmix.
-                aux.celt_dec.disable_inv = self.channels == 1;
-                self.aux = Some(aux);
-            }
-            // Reverse of the mono->stereo seed: on a stereo->mono switch, seed the
-            // aux (mono) CELT decoder from the primary (stereo channel 0) so its
-            // MDCT-overlap/energy state is continuous with the preceding stereo
-            // packets (the primary was the continuous decoder during them).
-            if !self.prev_used_aux
-                && packet_channels == 1
-                && self.channels == 2
-                && (mode == OpusMode::CeltOnly || mode == OpusMode::Hybrid)
-            {
-                let (aux_opt, primary) = (&mut self.aux, &self.celt_dec);
-                if let Some(aux) = aux_opt.as_mut() {
-                    aux.celt_dec.seed_from(primary);
-                }
-            }
-            let Some(aux) = self.aux.as_mut() else {
-                return Err(Error::Internal("auxiliary decoder missing"));
-            };
-            let mut buf = vec![0.0f32; frame_size * packet_channels];
-            let n = aux.decode(input, frame_size, &mut buf)?;
-            self.last_range = aux.last_range;
-            if packet_channels == 1 && self.channels == 2 {
-                for i in 0..n {
-                    let v = buf[i];
-                    output[2 * i] = v;
-                    output[2 * i + 1] = v;
-                }
-            } else if packet_channels == 2 && self.channels == 1 {
-                for i in 0..n {
-                    output[i] = 0.5 * (buf[2 * i] + buf[2 * i + 1]);
-                }
-            } else {
-                let m = (n * self.channels).min(output.len()).min(buf.len());
-                output[..m].copy_from_slice(&buf[..m]);
-            }
-            self.prev_mode = Some(mode);
-            self.prev_used_aux = true;
-            return Ok(n);
-        }
-
-        // First primary (native-channel) packet after a run of aux (mono-in-stereo)
-        // packets: seed the primary CELT decoder's inter-frame state from the aux
-        // so the mono->stereo MDCT overlap-add is continuous (matches libopus's
-        // single continuous decoder). SILK carries its own state through the
-        // primary already; this is for the CELT/Hybrid high band.
-        if self.prev_used_aux {
-            self.prev_used_aux = false;
-            if (mode == OpusMode::CeltOnly || mode == OpusMode::Hybrid) && self.channels == 2 {
-                if let Some(aux) = self.aux.as_ref() {
-                    self.celt_dec.seed_from(&aux.celt_dec);
-                }
-            }
-        }
-
+        // A packet's channel count may differ from ours, and a stream may switch
+        // between mono and stereo. As in libopus, ONE decoder takes every packet, so
+        // its inter-frame state stays one continuous chain across the switches:
+        // - mono packet, stereo output: SILK feeds both resamplers, CELT runs with
+        //   C=1, CC=2;
+        // - stereo packet, mono output: SILK renders the mid channel, CELT runs with
+        //   C=2, CC=1 and averages both spectra before the inverse MDCT.
         let code = toc & 0x03;
         let frame_count: usize;
         // At most 48 frames per packet (RFC 6716 3.2.5): a fixed table, not a
@@ -3239,7 +3153,7 @@ impl OpusDecoder {
                     }
                 }
                 self.prev_redundancy = false;
-                // Mono packet in a stereo stream => C=1, CC=2 (continuous state).
+                // C is the packet's count, CC ours (continuous state).
                 self.celt_dec.set_stream_channels(packet_channels);
 
                 for (fi, payload) in frame_payloads.iter().enumerate() {
