@@ -2165,6 +2165,9 @@ pub struct OpusDecoder {
     channels: usize,
 
     prev_mode: Option<OpusMode>,
+    /// libopus st->mode: the last packet's mode. `prev_mode` also follows
+    /// concealment, which continues in CELT after a SILK->CELT redundant frame.
+    packet_mode: Option<OpusMode>,
     frame_size: usize,
     /// libopus st->frame_size: the last packet's PER-FRAME size (caps PLC chunks).
     last_frame_size: usize,
@@ -2264,6 +2267,7 @@ impl OpusDecoder {
             sampling_rate,
             channels,
             prev_mode: None,
+            packet_mode: None,
             frame_size: 0,
             last_frame_size: 0,
             bandwidth: Bandwidth::Auto,
@@ -2511,19 +2515,22 @@ impl OpusDecoder {
         Ok(())
     }
 
-    /// Forward-error-correction decode: reconstruct a LOST frame from the LBRR
-    /// (low-bitrate redundancy) embedded in the NEXT received `packet`. Drives
-    /// the SILK decoder in FLAG_DECODE_LBRR mode, which self-selects: it decodes
-    /// the redundant frame when the packet carries LBRR for it, and falls back
-    /// to PLC extrapolation when it doesn't. CELT-only or multi-frame packets
-    /// fall back to plain PLC (no SILK LBRR to recover). After this call the
-    /// caller decodes `packet` normally for the following frame.
+    /// Forward-error-correction decode: reconstruct LOST audio from the LBRR
+    /// (low-bitrate redundancy) embedded in the NEXT received `packet`.
+    /// `frame_size` is the duration that was lost.
+    ///
+    /// As in libopus, the redundancy of the packet's FIRST frame covers the last
+    /// frame before the packet. Anything lost before that is concealed, and so are
+    /// SILK frames that the packet has no redundancy for. All of it is concealed
+    /// if the packet or the one before the loss is CELT-only, or if `frame_size` is
+    /// shorter than one frame of the packet. After this call the caller decodes
+    /// `packet` normally for the following audio.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidPacket`] if `input` is malformed or truncated;
-    /// [`Error::BufferTooSmall`] if `frame_size` exceeds the decoder's capacity or
-    /// `output`; [`Error::Internal`] if a codec stage fails.
+    /// [`Error::InvalidPacket`] if `packet` is malformed or truncated;
+    /// [`Error::BufferTooSmall`] if `output` cannot hold `frame_size`;
+    /// [`Error::Internal`] if a codec stage fails.
     pub fn decode_fec(
         &mut self,
         packet: &[u8],
@@ -2533,82 +2540,30 @@ impl OpusDecoder {
         if packet.is_empty() {
             return self.decode_plc(frame_size, output);
         }
-        let toc = packet[0];
-        let mode = mode_from_toc(toc);
-        // FEC only lives in SILK/hybrid low band; code-0 (single frame) only.
-        if mode == OpusMode::CeltOnly || (toc & 0x03) != 0 {
-            return self.decode_plc(frame_size, output);
-        }
-        let bandwidth = bandwidth_from_toc(toc);
-        let payload = &packet[1..];
-
-        let out_samples = frame_size * self.channels;
-        if output.len() < out_samples {
+        if output.len() < frame_size * self.channels {
             return Err(Error::BufferTooSmall("Output buffer too small"));
         }
-        for v in output.iter_mut().take(out_samples) {
-            *v = 0.0;
-        }
-        let frame_ms = (frame_size as i32 * 1000 / self.sampling_rate).max(1);
-        let internal_rate = if mode == OpusMode::Hybrid {
-            16000
-        } else {
-            match bandwidth {
-                Bandwidth::Narrowband => 8000,
-                Bandwidth::Mediumband => 12000,
-                _ => 16000,
-            }
-        };
-        if internal_rate != self.prev_internal_rate {
-            self.silk_resampler.init(internal_rate, self.sampling_rate);
-            self.prev_internal_rate = internal_rate;
-        }
-        let internal_frame = (frame_ms * internal_rate / 1000) as usize;
-        let ratio = self.sampling_rate as f64 / internal_rate as f64;
-        self.silk_dec.produce_lr = false;
-        self.silk_dec.n_channels_internal = 1;
-
-        let mut rc = RangeCoder::new_decoder(payload);
-        let n16 = internal_frame;
-        if n16 + 2 > self.w_pcm_i16.len() {
-            return Err(Error::BufferTooSmall("opus FEC: frame exceeds buffer"));
-        }
-        self.w_pcm_i16[0] = self.silk_s_mid[0];
-        self.w_pcm_i16[1] = self.silk_s_mid[1];
-        let ret = self.silk_dec.decode(
-            &mut rc,
-            &mut self.w_pcm_i16[2..n16 + 2],
-            silk::decode_frame::FLAG_DECODE_LBRR,
-            true,
-            frame_ms,
-            internal_rate,
-        );
-        if ret < 0 {
-            return Err(Error::Internal("SILK FEC failed"));
-        }
-        let dec = ret as usize;
-        if dec >= 2 {
-            self.silk_s_mid[0] = self.w_pcm_i16[dec];
-            self.silk_s_mid[1] = self.w_pcm_i16[dec + 1];
-        }
-        // Always through the resampler (equal rates included): Copy mode carries
-        // libopus's delay_matrix_dec delay (see decode()).
+        let mut payload_tab: [&[u8]; 48] = [&[]; 48];
+        Self::parse_packet(packet, &mut payload_tab)?;
+        let toc = packet[0];
+        let fec_size = repacketizer::samples_per_frame(toc, self.sampling_rate) as usize;
+        if frame_size < fec_size
+            || mode_from_toc(toc) == OpusMode::CeltOnly
+            || self.packet_mode == Some(OpusMode::CeltOnly)
         {
-            let out_len = (dec as f64 * ratio) as usize;
-            let src: Vec<i16> = self.w_pcm_i16[1..1 + dec].to_vec();
-            self.silk_resampler
-                .process(&mut self.w_pcm_resampled[..out_len], &src, dec as i32);
-            for i in 0..out_len {
-                let v = self.w_pcm_resampled[i] as f32 / 32768.0;
-                for ch in 0..self.channels {
-                    let idx = i * self.channels + ch;
-                    if idx < output.len() {
-                        output[idx] = v;
-                    }
-                }
-            }
+            return self.decode_plc(frame_size, output);
         }
-        self.prev_mode = Some(mode);
+        let concealed = frame_size - fec_size;
+        if concealed > 0 {
+            self.decode_plc(concealed, output)?;
+        }
+        let output = &mut output[concealed * self.channels..];
+        // A frame of at most one byte is DTX: it holds no redundancy.
+        if payload_tab[0].len() <= 1 {
+            self.decode_plc(fec_size, output)?;
+        } else {
+            self.decode_frames(toc, &payload_tab[..1], true, output)?;
+        }
         Ok(frame_size)
     }
 
@@ -2629,24 +2584,40 @@ impl OpusDecoder {
             return self.decode_plc(frame_size, output);
         }
 
-        let toc = input[0];
-        let mode = mode_from_toc(toc);
-        let packet_channels = channels_from_toc(toc);
-        let bandwidth = bandwidth_from_toc(toc);
-        let frame_duration_ms = frame_duration_ms_from_toc(toc);
-
-        // A packet's channel count may differ from ours, and a stream may switch
-        // between mono and stereo. As in libopus, ONE decoder takes every packet, so
-        // its inter-frame state stays one continuous chain across the switches:
-        // - mono packet, stereo output: SILK feeds both resamplers, CELT runs with
-        //   C=1, CC=2;
-        // - stereo packet, mono output: SILK renders the mid channel, CELT runs with
-        //   C=2, CC=1 and averages both spectra before the inverse MDCT.
-        let code = toc & 0x03;
-        let frame_count: usize;
         // At most 48 frames per packet (RFC 6716 3.2.5): a fixed table, not a
         // Vec per packet.
         let mut payload_tab: [&[u8]; 48] = [&[]; 48];
+        let frame_count = Self::parse_packet(input, &mut payload_tab)?;
+
+        // libopus opus_decoder.c opus_decode_native:
+        //   if (count*packet_frame_size > frame_size)
+        //      return OPUS_BUFFER_TOO_SMALL;
+        // The packet's own TOC duration must fit the caller's frame_size. We split
+        // the caller's buffer as sub_frame_size = frame_size / frame_count, so a
+        // malformed multi-frame packet (large frame count vs. a small caller
+        // buffer) would otherwise make sub_frame_size smaller than the 2.5/5 ms
+        // redundancy-fade region — the fuzzer-found out-of-bounds/underflow panics
+        // in redundancy_fade_start/redundancy_fade_end. C rejects such packets
+        // here; so do we.
+        let packet_frame_samples =
+            repacketizer::samples_per_frame(input[0], self.sampling_rate) as usize;
+        // ...and the decoded samples must fit the caller's `output` slice, which
+        // is independent of `frame_size` (an undersized slice used to panic on
+        // an out-of-range slice index; found by the decode property tests).
+        if frame_count * packet_frame_samples > frame_size
+            || output.len() < frame_count * packet_frame_samples * self.channels
+        {
+            return Err(Error::BufferTooSmall("Output buffer too small"));
+        }
+        self.decode_frames(input[0], &payload_tab[..frame_count], false, output)
+    }
+
+    /// Split a packet into the payloads of its frames (libopus
+    /// opus_packet_parse_impl) and return their number.
+    fn parse_packet<'a>(input: &'a [u8], payload_tab: &mut [&'a [u8]; 48]) -> Result<usize, Error> {
+        let toc = input[0];
+        let code = toc & 0x03;
+        let frame_count: usize;
 
         match code {
             0 => {
@@ -2784,28 +2755,42 @@ impl OpusDecoder {
             return Err(Error::InvalidPacket("frame exceeds 1275 bytes"));
         }
 
-        // libopus opus_decoder.c opus_decode_native:
-        //   if (count*packet_frame_size > frame_size)
-        //      return OPUS_BUFFER_TOO_SMALL;
-        // The packet's own TOC duration must fit the caller's frame_size. We split
-        // the caller's buffer as sub_frame_size = frame_size / frame_count, so a
-        // malformed multi-frame packet (large frame count vs. a small caller
-        // buffer) would otherwise make sub_frame_size smaller than the 2.5/5 ms
-        // redundancy-fade region — the fuzzer-found out-of-bounds/underflow panics
-        // in redundancy_fade_start/redundancy_fade_end. C rejects such packets
-        // here; so do we.
-        let packet_frame_samples =
-            repacketizer::samples_per_frame(toc, self.sampling_rate) as usize;
-        // ...and the decoded samples must fit the caller's `output` slice, which
-        // is independent of `frame_size` (an undersized slice used to panic on
-        // an out-of-range slice index; found by the decode property tests).
-        if frame_count * packet_frame_samples > frame_size
-            || output.len() < frame_count * packet_frame_samples * self.channels
-        {
-            return Err(Error::BufferTooSmall("Output buffer too small"));
-        }
+        Ok(frame_count)
+    }
+
+    /// Decode the frames of one packet to `output`, which must hold them: libopus
+    /// opus_decode_frame for each payload. With `fec` the SILK layer decodes the
+    /// frame's LBRR data instead of the frame, and the CELT layer of a hybrid frame
+    /// is concealed, because it has no redundancy.
+    fn decode_frames(
+        &mut self,
+        toc: u8,
+        frame_payloads: &[&[u8]],
+        fec: bool,
+        output: &mut [f32],
+    ) -> Result<usize, Error> {
+        let mode = mode_from_toc(toc);
+        // A packet's channel count may differ from ours, and a stream may switch
+        // between mono and stereo. As in libopus, ONE decoder takes every packet, so
+        // its inter-frame state stays one continuous chain across the switches:
+        // - mono packet, stereo output: SILK feeds both resamplers, CELT runs with
+        //   C=1, CC=2;
+        // - stereo packet, mono output: SILK renders the mid channel, CELT runs with
+        //   C=2, CC=1 and averages both spectra before the inverse MDCT.
+        let packet_channels = channels_from_toc(toc);
+        let bandwidth = bandwidth_from_toc(toc);
+        let frame_duration_ms = frame_duration_ms_from_toc(toc);
+        let frame_count = frame_payloads.len();
+        let lost_flag = if fec {
+            silk::decode_frame::FLAG_DECODE_LBRR
+        } else {
+            silk::decode_frame::FLAG_DECODE_NORMAL
+        };
+
         // The caller's frame_size is a CAPACITY (libopus): decode exactly the
         // packet's own duration and return it.
+        let packet_frame_samples =
+            repacketizer::samples_per_frame(toc, self.sampling_rate) as usize;
         let frame_size = frame_count * packet_frame_samples;
 
         // ---- Mode-transition frame (opus_decoder.c opus_decode_frame) ----
@@ -2850,6 +2835,7 @@ impl OpusDecoder {
             self.prev_internal_rate = 0; // re-init both SILK resamplers
         }
 
+        self.packet_mode = Some(mode);
         self.frame_size = frame_size;
         self.last_frame_size = frame_size / frame_count;
         self.bandwidth = bandwidth;
@@ -2943,7 +2929,7 @@ impl OpusDecoder {
                             silk_dec.decode(
                                 &mut rc,
                                 &mut pcm_i16[2..pcm_i16_len + 2],
-                                silk::decode_frame::FLAG_DECODE_NORMAL,
+                                lost_flag,
                                 sf == 0,
                                 frame_duration_ms,
                                 internal_sample_rate,
@@ -3046,7 +3032,7 @@ impl OpusDecoder {
                     let red_end_band = celt_endband_for_bandwidth(bandwidth);
                     let mut red_buf = [0.0f32; 480]; // F5 * <=2ch, planar
                     let mut red_bytes = 0usize;
-                    if rc.tell() + 17 <= (plen as i32) * 8 {
+                    if !fec && rc.tell() + 17 <= (plen as i32) * 8 {
                         redundancy = true;
                         celt_to_silk = rc.decode_bit_logp(1);
                         red_bytes = plen - (((rc.tell() + 7) >> 3) as usize);
@@ -3135,7 +3121,9 @@ impl OpusDecoder {
                     }
                     self.prev_redundancy = redundancy && !celt_to_silk;
                     prev_mode_frame = Some(OpusMode::SilkOnly);
-                    self.last_range = rc.rng ^ redundant_rng;
+                    if !fec {
+                        self.last_range = rc.rng ^ redundant_rng;
+                    }
                     self.rc_scratch = rc.buf; // reuse the payload buffer next frame
                 }
                 self.prev_mode = Some(OpusMode::SilkOnly);
@@ -3284,7 +3272,7 @@ impl OpusDecoder {
                         silk_dec.decode(
                             &mut rc,
                             &mut pcm_i16[2..pcm_silk_i16_len + 2],
-                            silk::decode_frame::FLAG_DECODE_NORMAL,
+                            lost_flag,
                             true,
                             frame_duration_ms,
                             internal_sample_rate,
@@ -3377,7 +3365,7 @@ impl OpusDecoder {
                     let mut celt_to_silk = false;
                     let mut red_bytes = 0usize;
                     let mut effective_len = plen;
-                    if rc.tell() + 37 <= (plen as i32) * 8 {
+                    if !fec && rc.tell() + 37 <= (plen as i32) * 8 {
                         redundancy = rc.decode_bit_logp(12);
                         if redundancy {
                             celt_to_silk = rc.decode_bit_logp(1);
@@ -3428,7 +3416,13 @@ impl OpusDecoder {
                     }
                     self.celt_dec.set_stream_channels(packet_channels);
                     let total_bits = (effective_len * 8) as i32;
-                    {
+                    if fec {
+                        self.celt_dec.plc_start = 17;
+                        self.celt_dec.last_end_band = celt_end_band;
+                        self.celt_dec
+                            .conceal_lost(sub_frame_size, &mut self.w_celt_out[..silk_out_len]);
+                        self.celt_dec.plc_start = 0;
+                    } else {
                         let (celt_dec, celt_planar) = (&mut self.celt_dec, &mut self.w_celt_planar);
                         celt_dec.decode_from_range_coder_with_band_range(
                             &mut rc,
@@ -3503,7 +3497,9 @@ impl OpusDecoder {
                         self.first_frame_redundancy = redundancy;
                     }
                     self.prev_redundancy = redundancy && !celt_to_silk;
-                    self.last_range = rc.rng ^ redundant_rng;
+                    if !fec {
+                        self.last_range = rc.rng ^ redundant_rng;
+                    }
                     self.rc_scratch = rc.buf; // reuse the payload buffer next frame
                 }
                 self.prev_mode = Some(OpusMode::Hybrid);

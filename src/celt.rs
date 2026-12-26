@@ -3000,7 +3000,7 @@ pub struct CeltDecoder {
     /// hybrid frame -> noise PLC of the high band only).
     pub plc_start: usize,
     /// libopus `st->end`: the last decoded frame's end band.
-    last_end_band: usize,
+    pub(crate) last_end_band: usize,
     /// Pitch lag from the first lost frame, reused across a loss burst.
     last_pitch_index: i32,
     /// LPC coefficients (per channel, PLC_LPC_ORDER) computed at the first loss
