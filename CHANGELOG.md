@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.3](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.2...v1.2.3) - 2026-12-26
+
+### Fixed
+
+- recover stereo, long and multi-frame packets with decode_fec
+- mono channel switch
+
+### Other
+
+- Merge commit '1867c03' into vet46
+- *(deps)* bump rusty_alloc-api from 2.6.0 to 2.7.1
+
 ## [1.2.2](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.1...v1.2.2) - 2026-12-23
 
 ### Performance
