@@ -270,6 +270,8 @@ fn downmix_and_resample(
     x: &[f32],
     y: &mut [f32],
     s: &mut [f32; 3],
+    tmp_buf: &mut [f32; 960],
+    tmp3x_buf: &mut [f32; 960],
     subframe: usize,
     offset: usize,
     channels: usize,
@@ -286,8 +288,8 @@ fn downmix_and_resample(
     // downmix all channels (c1=0, c2=-2), scale 1/C.
     let scale = 1.0f32 / channels as f32;
     // run_analysis feeds at most fs/50 samples: <= 960 here at every rate (and
-    // 3 x 320 for the 16 kHz zero-order hold). Stack scratch, not a per-call Vec.
-    let mut tmp_buf = [0.0f32; 960];
+    // 3 x 320 for the 16 kHz zero-order hold). Caller-owned scratch: each
+    // branch below writes all of `tmp` before anything reads it.
     let tmp = &mut tmp_buf[..subframe];
     // Mono and stereo walk the interleaved input as slices (one range check,
     // vectorisable); the sum keeps its `0.0 + a (+ b)` order. Other channel
@@ -328,7 +330,6 @@ fn downmix_and_resample(
         }
         16000 => {
             // "Don't do this at home": zero-order-hold 3x then down2.
-            let mut tmp3x_buf = [0.0f32; 960];
             let tmp3x = &mut tmp3x_buf[..3 * subframe];
             for j in 0..subframe {
                 tmp3x[3 * j] = tmp[j];
@@ -373,6 +374,12 @@ pub struct TonalityAnalysisState {
     initialized: bool,
     rnn_state: [f32; MAX_NEURONS],
     downmix_state: [f32; 3],
+    /// Scratch for `downmix_and_resample`: every cell it reads it has written
+    /// in the same call, so it lives here instead of being zeroed per call.
+    downmix_tmp: [f32; 960],
+    downmix_tmp3x: [f32; 960],
+    /// The tonality FFT's output, fully written by each analysis.
+    fft_scratch: [KissCpx; 480],
     info: [AnalysisInfo; DETECT_SIZE],
 }
 
@@ -408,6 +415,9 @@ impl TonalityAnalysisState {
             initialized: false,
             rnn_state: [0.0; MAX_NEURONS],
             downmix_state: [0.0; 3],
+            downmix_tmp: [0.0; 960],
+            downmix_tmp3x: [0.0; 960],
+            fft_scratch: [KissCpx::new(0.0, 0.0); 480],
             info: [AnalysisInfo::default(); DETECT_SIZE],
         }
     }
@@ -613,6 +623,8 @@ fn tonality_analysis(
             x,
             &mut tonal.inmem[mf..mf + fill],
             &mut tonal.downmix_state,
+            &mut tonal.downmix_tmp,
+            &mut tonal.downmix_tmp3x,
             fill,
             offset,
             channels,
@@ -635,18 +647,22 @@ fn tonality_analysis(
 
     // is_digital_silence (float build): a THRESHOLD at 1 LSB, not exact zero.
     let silence_thresh = 1.0f32 / (1i64 << lsb_depth) as f32;
-    let is_silence = tonal.inmem.iter().fold(0.0f32, |m, &v| m.max(v.abs())) <= silence_thresh;
+    let is_silence = crate::fmath::max_abs(&tonal.inmem) <= silence_thresh;
 
-    let mut fft_in = [KissCpx::new(0.0, 0.0); N];
-    let mut fft_out = [KissCpx::new(0.0, 0.0); N];
+    // Each element written once (was: a zeroed 480-entry array, then every
+    // entry overwritten). Element N-1-i takes the window's i-th tap.
+    let fft_in: [KissCpx; N] = core::array::from_fn(|k| {
+        if k < N2 {
+            let w = ANALYSIS_WINDOW[k];
+            KissCpx::new(w * tonal.inmem[k], w * tonal.inmem[N2 + k])
+        } else {
+            let i = N - 1 - k;
+            let w = ANALYSIS_WINDOW[i];
+            KissCpx::new(w * tonal.inmem[N - i - 1], w * tonal.inmem[N + N2 - i - 1])
+        }
+    });
     let mut tonality = [0.0f32; 240];
     let mut noisiness = [0.0f32; 240];
-    for i in 0..N2 {
-        let w = ANALYSIS_WINDOW[i];
-        fft_in[i] = KissCpx::new(w * tonal.inmem[i], w * tonal.inmem[N2 + i]);
-        fft_in[N - i - 1] =
-            KissCpx::new(w * tonal.inmem[N - i - 1], w * tonal.inmem[N + N2 - i - 1]);
-    }
     tonal
         .inmem
         .copy_within(ANALYSIS_BUF_SIZE - 240..ANALYSIS_BUF_SIZE, 0);
@@ -657,6 +673,8 @@ fn tonality_analysis(
             x,
             &mut tonal.inmem[240..240 + remaining],
             &mut tonal.downmix_state,
+            &mut tonal.downmix_tmp,
+            &mut tonal.downmix_tmp3x,
             remaining,
             offset + ANALYSIS_BUF_SIZE - mf,
             channels,
@@ -675,11 +693,14 @@ fn tonality_analysis(
 
     // opus_fft: scale in the bitrev input copy, then in-place FFT.
     let scale = kfft.scale();
+    // The bit-reversal is a permutation of 0..N, so the scatter writes every
+    // entry: the state's scratch needs no clearing.
+    let fft_out = &mut tonal.fft_scratch;
     for (i, v) in fft_in.iter().enumerate() {
         fft_out[kfft.bitrev[i] as usize] = KissCpx::new(scale * v.r, scale * v.i);
     }
-    opus_fft_impl(kfft, &mut fft_out);
-    let out = &fft_out;
+    opus_fft_impl(kfft, fft_out);
+    let out = &tonal.fft_scratch;
 
     let info_idx = write_pos_now;
     if out[0].r.is_nan() {

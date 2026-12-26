@@ -3,6 +3,9 @@ use crate::silk::macros::*;
 
 #[inline]
 pub fn silk_k2a_q16(a_q24: &mut [i32], rc_q16: &[i32], order: usize) {
+    // `n` and `k - n - 1` are below `k < order`: with the lengths bounded once,
+    // every access in the recursion is provably in range.
+    assert!(order <= a_q24.len() && order <= rc_q16.len());
     for k in 0..order {
         let rc = rc_q16[k];
         for n in 0..((k + 1) >> 1) {
@@ -20,6 +23,10 @@ pub fn silk_schur64(rc_q16: &mut [i32], c: &[i32], order: usize) -> i32 {
     let mut c_tmp1_q30: i32;
     let mut c_tmp2_q30: i32;
     let mut rc_tmp_q31: i32;
+    // One bound for the whole recursion: every `c_matrix[n + k + 1]` below has
+    // `n + k + 1 <= order`, now provably inside the matrix (was a check per
+    // access in the inner loop).
+    assert!(order <= MAX_SHAPE_LPC_ORDER, "Schur order {order}");
 
     if c[0] <= 0 {
         for v in rc_q16.iter_mut().take(order) {

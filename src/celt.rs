@@ -1539,7 +1539,6 @@ pub struct CeltEncoder {
     /// (celt_encoder.c celt_preemphasis + compute_mdcts). 1 = 48 kHz input.
     pub upsample: usize,
     syn_mem: Vec<f32>,
-    enc_decode_mem: Vec<f32>,
     old_band_e: Vec<f32>,
     preemph_mem: Vec<f32>,
     tonal_average: i32,
@@ -1581,8 +1580,7 @@ pub struct CeltEncoder {
     w_ebits: Vec<i32>,
     w_fine_priority: Vec<i32>,
     w_collapse_masks: Vec<u32>,
-    w_band_amp_synth: Vec<f32>,
-    w_freq_synth: Vec<f32>,
+    w_lowband_scratch: [f32; crate::pvq::MAX_PVQ_N],
     consec_transient: i32,
 
     w_prefilter_pre: Vec<f32>,
@@ -1985,7 +1983,6 @@ impl CeltEncoder {
             complexity: 9,
             upsample: 1,
             syn_mem: vec![0.0; syn_mem_size],
-            enc_decode_mem: vec![0.0; syn_mem_size],
             old_band_e: vec![0.0; nb_x_ch],
             preemph_mem: vec![0.0; channels],
             tonal_average: 256,
@@ -2025,8 +2022,7 @@ impl CeltEncoder {
             w_ebits: vec![0; nb_x_ch],
             w_fine_priority: vec![0; nb_x_ch],
             w_collapse_masks: vec![0; nb_x_ch],
-            w_band_amp_synth: vec![0.0; nb_x_ch],
-            w_freq_synth: vec![0.0; frame_x_ch + 4],
+            w_lowband_scratch: [0.0; crate::pvq::MAX_PVQ_N],
 
             w_prefilter_pre: vec![0.0; channels * (COMBFILTER_MAXPERIOD + MAX_FRAME_SIZE)],
             w_prefilter_pitch_buf: vec![0.0; (COMBFILTER_MAXPERIOD + MAX_FRAME_SIZE) >> 1],
@@ -2098,7 +2094,7 @@ impl CeltEncoder {
             let ovl = mode.overlap.min(frame_size);
             // In API-rate samples (C: CC*(N-overlap)/upsample).
             let head = (frame_size - ovl) / up * channels;
-            let maxabs = |s: &[f32]| s.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let maxabs = crate::fmath::max_abs;
             let n = (nu * channels).min(pcm.len());
             let head_max = maxabs(&pcm[..head.min(n)]);
             let tail_max = maxabs(&pcm[head.min(n)..n]);
@@ -2852,6 +2848,7 @@ impl CeltEncoder {
             resynth,
             false,
             &mut 0u32,
+            &mut self.w_lowband_scratch,
         );
 
         if anti_collapse_rsv > 0 {
@@ -2872,58 +2869,9 @@ impl CeltEncoder {
             channels,
         );
 
-        if resynth {
-            let _prof = crate::prof::scope(crate::prof::Stage::CeltSynth);
-            let band_amp_synth = &mut self.w_band_amp_synth[..nb_ebands * channels];
-            log2amp(mode, nb_ebands, band_amp_synth, &self.old_band_e, channels);
-            self.w_freq_synth[..frame_size * channels].fill(0.0);
-            let freq_synth = &mut self.w_freq_synth[..frame_size * channels];
-            denormalise_bands(
-                mode,
-                x,
-                freq_synth,
-                band_amp_synth,
-                start_band,
-                end_band,
-                channels,
-                (1 << lm) as usize,
-            );
-            let (syn_shift, syn_b) = if is_transient {
-                (mode.max_lm, 1 << lm)
-            } else {
-                (mode.max_lm - lm, 1)
-            };
-            let syn_n = frame_size / syn_b;
-            let decode_buf_size = 2048;
-
-            for c in 0..channels {
-                let co = c * syn_mem_size;
-                self.enc_decode_mem
-                    .copy_within(co + frame_size..co + decode_buf_size + overlap, co);
-            }
-
-            for c in 0..channels {
-                let co = c * syn_mem_size;
-                let out_syn_idx = decode_buf_size - frame_size;
-                for bi in 0..syn_b {
-                    let syn_stride = if is_transient {
-                        mode.short_mdct_size
-                    } else {
-                        syn_n
-                    };
-                    mode.mdct.backward_with(
-                        &mut self.w_mdct,
-                        &freq_synth[c * frame_size + bi..],
-                        &mut self.enc_decode_mem[co + out_syn_idx + bi * syn_stride..],
-                        mode.window,
-                        overlap,
-                        syn_shift,
-                        syn_b,
-                    );
-                }
-            }
-        }
-
+        // No frame-level resynthesis: libopus runs it only under the RESYNTH
+        // debug define, and nothing here reads what it would write. The
+        // band-level resynthesis theta RDO needs is inside quant_all_bands.
         self.last_band_log_e.copy_from_slice(&self.old_band_e);
 
         if !is_transient {
@@ -3016,11 +2964,11 @@ pub struct CeltDecoder {
     pub downsample: usize,
     /// libopus `disable_inv = channels == 1`: a decoder whose output is mono
     /// ignores the intensity-stereo inversion flag so the downmix cannot cancel.
-    /// Set on the stereo aux decoder that feeds a mono output.
     pub disable_inv: bool,
     // Bitstream (coded) channels C; normally == channels (CC). A mono packet in a
-    // stereo decoder sets this to 1 (C=1, CC=2) so the CELT inter-frame state stays
-    // one continuous chain across mono<->stereo switches, matching libopus.
+    // stereo decoder sets this to 1 (C=1, CC=2) and a stereo packet in a mono
+    // decoder to 2 (C=2, CC=1), so the CELT inter-frame state stays one continuous
+    // chain across mono<->stereo switches, matching libopus.
     stream_channels: usize,
     decode_mem: Vec<f32>,
     old_band_e: Vec<f32>,
@@ -3052,7 +3000,7 @@ pub struct CeltDecoder {
     /// hybrid frame -> noise PLC of the high band only).
     pub plc_start: usize,
     /// libopus `st->end`: the last decoded frame's end band.
-    last_end_band: usize,
+    pub(crate) last_end_band: usize,
     /// Pitch lag from the first lost frame, reused across a loss burst.
     last_pitch_index: i32,
     /// LPC coefficients (per channel, PLC_LPC_ORDER) computed at the first loss
@@ -3067,6 +3015,7 @@ pub struct CeltDecoder {
     w_fine_priority: Vec<i32>,
     w_x: Vec<f32>,
     w_collapse_masks: Vec<u32>,
+    w_lowband_scratch: [f32; crate::pvq::MAX_PVQ_N],
     w_freq: Vec<f32>,
     w_band_amp: Vec<f32>,
     w_pcm_frame: Vec<f32>,
@@ -3079,12 +3028,13 @@ impl CeltDecoder {
     pub fn new(mode: &'static CeltMode, channels: usize) -> Self {
         let overlap = mode.overlap;
         let nb_ebands = mode.nb_ebands;
-        let nb_x_ch = nb_ebands * channels;
         // libopus keeps 2*nbEBands of energy state even in a mono decoder: the
         // hidden channel-1 copy feeds `oldBandE = max(ch0, ch1)` for mono packets,
         // which matters after concealment (only ch0 decays during PLC).
         let nb_state = 2 * nb_ebands;
-        let dec_frame_x_ch = DECODE_BUFFER_SIZE * channels;
+        // The work buffers hold the CODED channels, which can be two in a mono
+        // decoder as well.
+        let dec_frame_x_ch = DECODE_BUFFER_SIZE * 2;
         Self {
             mode,
             channels,
@@ -3123,73 +3073,24 @@ impl CeltDecoder {
             w_cap: vec![0; nb_ebands],
             w_offsets: vec![0; nb_ebands],
             w_pulses: vec![0; nb_ebands],
-            w_ebits: vec![0; nb_x_ch],
-            w_fine_priority: vec![0; nb_x_ch],
+            w_ebits: vec![0; nb_state],
+            w_fine_priority: vec![0; nb_state],
 
             w_x: vec![0.0; dec_frame_x_ch + STRIDE_ACCESS_PAD],
-            w_collapse_masks: vec![0; nb_x_ch],
+            w_collapse_masks: vec![0; nb_state],
+            w_lowband_scratch: [0.0; crate::pvq::MAX_PVQ_N],
             w_freq: vec![0.0; dec_frame_x_ch + 4], // +4: NEON backward pre-rotation reads up to 3 elements past n2
-            w_band_amp: vec![0.0; nb_x_ch],
+            w_band_amp: vec![0.0; nb_state],
             w_pcm_frame: vec![0.0; DECODE_BUFFER_SIZE],
             w_post: vec![0.0; DECODE_BUFFER_SIZE + COMBFILTER_MAXPERIOD],
             w_mdct: Box::default(),
         }
     }
 
-    /// Seed this decoder's inter-frame state from another decoder (typically the
-    /// auxiliary mono decoder), replicating its channel 0 into every channel of
-    /// self. Used at a mono->stereo switch so the primary stereo CeltDecoder's
-    /// overlap/energy/prefilter state is continuous with the preceding mono
-    /// packets (which libopus keeps in one continuous decoder) — without this the
-    /// first stereo frame's MDCT overlap-add starts from silence.
-    pub fn seed_from(&mut self, src: &Self) {
-        let overlap = self.mode.overlap;
-        let nb = self.mode.nb_ebands;
-        let per_dm = DECODE_BUFFER_SIZE + overlap;
-        let src_ch = src.channels.max(1);
-        for c in 0..self.channels {
-            let sc = c.min(src_ch - 1);
-            self.decode_mem[c * per_dm..(c + 1) * per_dm]
-                .copy_from_slice(&src.decode_mem[sc * per_dm..(sc + 1) * per_dm]);
-            self.old_band_e[c * nb..(c + 1) * nb]
-                .copy_from_slice(&src.old_band_e[sc * nb..(sc + 1) * nb]);
-            self.old_band_e2[c * nb..(c + 1) * nb]
-                .copy_from_slice(&src.old_band_e2[sc * nb..(sc + 1) * nb]);
-            self.old_band_e3[c * nb..(c + 1) * nb]
-                .copy_from_slice(&src.old_band_e3[sc * nb..(sc + 1) * nb]);
-            self.preemph_mem[c] = src.preemph_mem[sc];
-            self.background_log_e[c * nb..(c + 1) * nb]
-                .copy_from_slice(&src.background_log_e[sc * nb..(sc + 1) * nb]);
-            self.prefilter_mem[c * COMBFILTER_MAXPERIOD..(c + 1) * COMBFILTER_MAXPERIOD]
-                .copy_from_slice(
-                    &src.prefilter_mem[sc * COMBFILTER_MAXPERIOD..(sc + 1) * COMBFILTER_MAXPERIOD],
-                );
-        }
-        if self.channels == 1 {
-            // Hidden channel-1 energy state (2*nbEBands, as libopus).
-            let sc = 1.min(src_ch - 1);
-            for (dst, srcv) in [
-                (&mut self.old_band_e, &src.old_band_e),
-                (&mut self.old_band_e2, &src.old_band_e2),
-                (&mut self.old_band_e3, &src.old_band_e3),
-                (&mut self.background_log_e, &src.background_log_e),
-            ] {
-                dst[nb..2 * nb].copy_from_slice(&srcv[sc * nb..(sc + 1) * nb]);
-            }
-        }
-        self.prefilter_period = src.prefilter_period;
-        self.prefilter_period_old = src.prefilter_period_old;
-        self.prefilter_gain = src.prefilter_gain;
-        self.prefilter_gain_old = src.prefilter_gain_old;
-        self.prefilter_tapset = src.prefilter_tapset;
-        self.prefilter_tapset_old = src.prefilter_tapset_old;
-        self.rng = src.rng;
-    }
-
-    /// Channels coded in the next packet's bitstream (1 for a mono packet decoded
-    /// by a stereo decoder — keeps 2-channel state continuous across switches).
+    /// Channels coded in the next packet's bitstream, 1 or 2. May differ from the
+    /// decoder's own count: the state stays continuous across switches.
     pub fn set_stream_channels(&mut self, sc: usize) {
-        self.stream_channels = sc.clamp(1, self.channels);
+        self.stream_channels = sc.clamp(1, 2);
     }
 
     /// libopus OPUS_RESET_STATE for the decoder: clear everything from rng onward,
@@ -3293,9 +3194,10 @@ impl CeltDecoder {
         // CC = state/output channels; C (=`channels`) = channels coded in the
         // bitstream. Mono packet in a stereo decoder: C=1, CC=2 — energy/allocation/
         // bands/denormalise all use C; synthesis writes CC output channels reading
-        // the single decoded channel.
+        // the single decoded channel. Stereo packet in a mono decoder: C=2, CC=1 —
+        // the two decoded spectra are averaged before the synthesis.
         let cc = self.channels;
-        let channels = self.stream_channels.clamp(1, cc);
+        let channels = self.stream_channels;
         let nb_ebands = mode.nb_ebands;
         let end_band = end_band.min(nb_ebands).max(start_band);
         let overlap = mode.overlap;
@@ -3570,6 +3472,7 @@ impl CeltDecoder {
             true,
             self.disable_inv,
             &mut self.rng,
+            &mut self.w_lowband_scratch,
         );
         // Trace X values for comparison with C decoder
         let mut anti_collapse_on = false;
@@ -3628,6 +3531,8 @@ impl CeltDecoder {
         // whole buffer. Taken only when that span provably lies inside every
         // channel (then denormalise_bands cannot bail early and leaves no cell
         // unwritten); anything else keeps the full clear.
+        // The span outside which `freq` is zero, for the inverse MDCT.
+        let mut coded_span = (0, frame_size);
         let lo = (mode.e_bands[start_band] as usize) << lm;
         let hi = (mode.e_bands[end_band] as usize) << lm;
         if !silence
@@ -3640,6 +3545,7 @@ impl CeltDecoder {
                 ch[..lo].fill(0.0);
                 ch[hi..].fill(0.0);
             }
+            coded_span = (lo, hi);
         } else {
             freq.fill(0.0);
         }
@@ -3661,6 +3567,14 @@ impl CeltDecoder {
             let bound = frame_size / ds;
             for c in 0..channels {
                 freq[c * frame_size + bound..(c + 1) * frame_size].fill(0.0);
+            }
+        }
+        // celt_synthesis, CC==1 && C==2: "Downmixing a stereo stream to mono". Both
+        // channels have the same coded span, so it still holds for the average.
+        if cc == 1 && channels == 2 {
+            let (left, right) = freq.split_at_mut(frame_size);
+            for (l, &r) in left.iter_mut().zip(right.iter()) {
+                *l = 0.5 * *l + 0.5 * r;
             }
         }
         // Always trace freq and band_amp for comparison
@@ -3731,22 +3645,22 @@ impl CeltDecoder {
                     overlap,
                     shift,
                     b,
+                    // Per-block coefficient span: the blocks are interleaved.
+                    (coded_span.0 / b, coded_span.1.div_ceil(b)),
                 );
             }
 
             const SIG_SAT: f32 = 536870911.0;
-            for i in 0..frame_size {
-                let v = &mut self.decode_mem[channel_mem_offset + out_syn_idx + i];
-                *v = v.clamp(-SIG_SAT, SIG_SAT);
-            }
-
-            // (No clear: the copy below overwrites every cell.)
+            // Saturate the synthesis in place and copy it out in the same pass
+            // (was a clamp pass over decode_mem, then a copy re-reading it).
+            // pcm_frame needs no clear: every cell is written here.
             let pcm_frame = &mut self.w_pcm_frame[..frame_size];
-
-            pcm_frame.copy_from_slice(
-                &self.decode_mem[channel_mem_offset + out_syn_idx
-                    ..channel_mem_offset + out_syn_idx + frame_size],
-            );
+            let syn = &mut self.decode_mem
+                [channel_mem_offset + out_syn_idx..channel_mem_offset + out_syn_idx + frame_size];
+            for (v, p) in syn.iter_mut().zip(pcm_frame.iter_mut()) {
+                *v = v.clamp(-SIG_SAT, SIG_SAT);
+                *p = *v;
+            }
             if pf_on || self.prefilter_gain > 0.0 || self.prefilter_gain_old > 0.0 {
                 // Set up w_post = [history | pcm_frame]. We apply combfilter in-place on
                 // w_post[COMBFILTER_MAXPERIOD..] so that later samples can reference
@@ -3800,27 +3714,27 @@ impl CeltDecoder {
                     ..channel_mem_offset + out_syn_idx + frame_size]
                     .copy_from_slice(pcm_frame);
             }
-            let mut new_mem = [0.0f32; COMBFILTER_MAXPERIOD];
+            // The newest COMBFILTER_MAXPERIOD samples, written straight into
+            // prefilter_mem (was: a zeroed 4 KB staging buffer, then a copy).
+            let pm =
+                &mut self.prefilter_mem[c * COMBFILTER_MAXPERIOD..(c + 1) * COMBFILTER_MAXPERIOD];
             if frame_size >= COMBFILTER_MAXPERIOD {
-                new_mem.copy_from_slice(&pcm_frame[frame_size - COMBFILTER_MAXPERIOD..frame_size]);
+                pm.copy_from_slice(&pcm_frame[frame_size - COMBFILTER_MAXPERIOD..frame_size]);
             } else {
-                new_mem[..COMBFILTER_MAXPERIOD - frame_size].copy_from_slice(
-                    &self.prefilter_mem
-                        [c * COMBFILTER_MAXPERIOD + frame_size..(c + 1) * COMBFILTER_MAXPERIOD],
-                );
-                new_mem[COMBFILTER_MAXPERIOD - frame_size..].copy_from_slice(pcm_frame);
+                pm.copy_within(frame_size..COMBFILTER_MAXPERIOD, 0);
+                pm[COMBFILTER_MAXPERIOD - frame_size..].copy_from_slice(pcm_frame);
             }
-            self.prefilter_mem[c * COMBFILTER_MAXPERIOD..(c + 1) * COMBFILTER_MAXPERIOD]
-                .copy_from_slice(&new_mem);
 
             let coef = mode.preemph[0];
             let mut m = self.preemph_mem[c];
             const VERY_SMALL: f32 = 1e-30f32;
             if ds == 1 {
-                for i in 0..frame_size {
-                    let x = pcm_frame[i];
+                // This channel's output window cut once and zipped with the
+                // input: no bounds check per sample.
+                let out = &mut pcm[c * frame_size..(c + 1) * frame_size];
+                for (o, &x) in out.iter_mut().zip(&pcm_frame[..frame_size]) {
                     let val = (x + VERY_SMALL + m).clamp(-SIG_SAT, SIG_SAT);
-                    pcm[c * frame_size + i] = val * (1.0 / 32768.0);
+                    *o = val * (1.0 / 32768.0);
                     m = val * coef;
                 }
             } else {
@@ -4074,6 +3988,7 @@ impl CeltDecoder {
                 overlap,
                 shift,
                 1,
+                (0, usize::MAX),
             );
         }
 
