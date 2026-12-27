@@ -170,12 +170,14 @@ pub fn silk_encode_stereo(
     only_middle: i8,
 ) {
     // C-compatible order: stereo_pred (5 ICDFs) first, then mid_only flag
-    // Use zero/neutral values for prediction (decoder discards these anyway)
-    ps_range_enc.encode_icdf(0, &SILK_STEREO_PRED_JOINT_ICDF, 8);
-    ps_range_enc.encode_icdf(0, &SILK_UNIFORM3_ICDF, 8);
-    ps_range_enc.encode_icdf(0, &SILK_UNIFORM5_ICDF, 8);
-    ps_range_enc.encode_icdf(0, &SILK_UNIFORM3_ICDF, 8);
-    ps_range_enc.encode_icdf(0, &SILK_UNIFORM5_ICDF, 8);
+    // Both weights are zero: entry 7 = 1 + 3 * 2 of SILK_STEREO_PRED_QUANT_Q13 and
+    // sub-step 2, the middle between -820 and 820. The decoder predicts the side from
+    // the mid with them for mid-only frames too, and index 0 would be a weight of -1.63.
+    ps_range_enc.encode_icdf(5 * 2 + 2, &SILK_STEREO_PRED_JOINT_ICDF, 8);
+    for _ in 0..2 {
+        ps_range_enc.encode_icdf(1, &SILK_UNIFORM3_ICDF, 8);
+        ps_range_enc.encode_icdf(2, &SILK_UNIFORM5_ICDF, 8);
+    }
     // Write mid-only flag (since ch1_VAD == 0 for our mid-only stereo, decoder always reads this)
     ps_range_enc.encode_icdf(only_middle as i32, &SILK_STEREO_ONLY_CODE_MID_ICDF, 8);
 }
