@@ -360,7 +360,16 @@ impl SilkDecoder {
             self.channel_state[1].n_frames_decoded += 1;
         }
 
-        self.prev_decode_only_middle = decode_only_middle;
+        if lost_flag == FLAG_PACKET_LOST {
+            // The next packet limits its gains by this index. Without the reset the
+            // sound bounces back if it got quieter during the loss (dec_API.c).
+            for ch in &mut self.channel_state[..self.n_channels_internal as usize] {
+                ch.last_gain_index = 10;
+            }
+        } else {
+            // A lost packet does not tell whether it had a side channel.
+            self.prev_decode_only_middle = decode_only_middle;
+        }
 
         if ret < 0 { ret } else { n_samples_out }
     }
