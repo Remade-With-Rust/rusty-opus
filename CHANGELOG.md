@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.4](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.3...v1.2.4) - 2026-12-27
+
+### Fixed
+
+- stereo sil weights
+- Sound is too loud after packet loss
+
 ## [1.2.3](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.2...v1.2.3) - 2026-12-26
 
 ### Fixed
