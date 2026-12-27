@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.2.4](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.3...v1.2.4) - 2026-12-27
+
+Two SILK bugs, both reported and fixed by @March-mitsuki (#54, #55, #56, #57). Upgrade if you encode stereo at low
+bitrates or decode streams with packet loss.
+
+### Fixed
+
+- **Stereo SILK and hybrid packets from the encoder came out in antiphase**, with the right side 12.4 dB louder than
+  the left, in every decoder. The encoder wrote the most negative side-prediction weight (-1.63) where it meant zero.
+  Low-bitrate stereo speech is affected; mono and CELT packets are not.
+- **Sound that got quieter during packet loss came back too loud.** After a concealed frame, the SILK decoder now
+  resets the gain index and keeps the side-channel flag, as libopus does.
+
+### Changed
+
+- **Encoder output changes for every stereo SILK and hybrid packet.** Mono and CELT output is unchanged.
+- **Audio already encoded with the stereo bug stays wrong.** The fault is stored in the packets, so upgrading does not
+  repair it: encode it again from the source.
+- Not changed: the encoder still codes only the mid channel in SILK and hybrid, so both sides carry the same sound there.
+
 ## [1.2.3](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.2...v1.2.3) - 2026-12-26
 
 ### Fixed
