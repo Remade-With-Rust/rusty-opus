@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.5](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.4...v1.2.5) - 2026-12-29
+
+### Other
+
+- 341,132 active installs
+- 337,727 active installs
+
 ## [1.2.4](https://github.com/Remade-With-Rust/rusty-opus/compare/v1.2.3...v1.2.4) - 2026-12-27
 
 Two SILK bugs, both reported and fixed by @March-mitsuki (#54, #55, #56, #57). Upgrade if you encode stereo at low
