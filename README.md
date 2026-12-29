@@ -1,4 +1,4 @@
-### In The Wild with 178,373 Active Installs (6 hour Issue response, 72 hour Issue closure)
+### In The Wild with 337,727 Active Installs (6 hour Issue response, 72 hour Issue closure)
 
 FREE RAG Converter Online -- <a href="https://RAGconverter.com">RAGconverter.com</a>
 
